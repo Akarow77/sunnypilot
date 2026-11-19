@@ -360,7 +360,7 @@ def main(demo=False):
     if model.adapter.is_native:
       gpu_on_lan = GpuOnLan(params.get("GpuOnLanHost") or "usb")  # default: laptop on the USB Ethernet link
       try:
-        model.adapter.warp()  # load the standalone warp now, not on the first frame
+        model.adapter.prepare_lan_warp()  # load before camera buffers are bound
       except Exception:
         cloudlog.exception("gpu on lan: warp failed to load")
         gpu_on_lan = None

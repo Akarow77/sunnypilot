@@ -4,12 +4,15 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import codecs
 import dataclasses
 import functools
 import inspect
 import os
+import pickle
 import sys
 import tempfile
+from types import SimpleNamespace
 from unittest import mock
 import numpy as np
 import unittest
@@ -112,8 +115,10 @@ class TestPlainArtifact(OpenpilotTestCase):
 
     def native(new_img, desire, traffic_convention, state_feat_q, output_buffers):
       feat = state_feat_q.mean(axis=0).reshape(1, 16) + new_img.float().mean() + desire.sum() + traffic_convention[0]
+      # The adapter aliases next_state_feat_q to its input; finish the shift before writing it back.
+      next_state = state_feat_q[1:].cat(feat * 2).contiguous().realize()
       Tensor.realize(output_buffers["outputs"].assign((feat @ self.weights + self.bias).relu()),
-                     output_buffers["next_state_feat_q"].assign(state_feat_q[1:].cat(feat * 2)))
+                     output_buffers["next_state_feat_q"].assign(next_state))
 
     def model_inputs(new_img):
       return {"new_img": new_img} | {name: Tensor(np.ones(shape, np.float32) * 0.5).realize() for name, shape in HOST.items()} | \
@@ -126,7 +131,8 @@ class TestPlainArtifact(OpenpilotTestCase):
     extras = {"input_specs": {"new_img": ((2, 6, MODEL_H // 2, MODEL_W // 2), "|u1", "CPU"), "state_feat_q": (STATE, "<f4", "CPU")}
               | {name: (shape, "<f4", "CPU") for name, shape in HOST.items()},
               "output_specs": {"outputs": (OUT, "<f4", "CPU"), "next_state_feat_q": (STATE, "<f4", "CPU")},
-              "metadata": {"output_shapes": {"outputs": OUT, "next_state_feat_q": STATE}}}
+              "metadata": {"output_shapes": {"outputs": OUT, "next_state_feat_q": STATE},
+                           "metadata": {"output_slices": codecs.encode(pickle.dumps({"test": slice(0, 32)}), "base64").decode()}}}
     write_bundle(path, {"run": part}, extras)
 
     fused = load_model(path, cache=False, extend=functools.partial(frame_part, warp_path))
@@ -143,6 +149,57 @@ class TestPlainArtifact(OpenpilotTestCase):
     native(**expected)
     for name in ("outputs", "next_state_feat_q"):
       assert np.array_equal(inputs["output_buffers"][name].numpy(), expected["output_buffers"][name].numpy()), name
+
+    split_path = os.path.join(self.tmp.name, "warp_split_tinygrad.pkl")
+    with mock.patch.object(sys, "argv", ["compile_warp", "--frame", FRAME, "--warp-to", f"{MODEL_W}x{MODEL_H}", "--output", split_path, "--split-frames"]):
+      compile_warp.main()
+    split = load_model(path, cache=False, extend=functools.partial(frame_part, split_path))
+    assert split["run"].input_names == ["big_frame", "frame", "host", "state_feat_q"]
+    offsets, packed = pack_layout(HOST, 0)
+    host = np.zeros(packed, np.uint8)
+    for name, shape in ({"tfm": (2, 3, 3)} | HOST).items():
+      np.ndarray(shape, np.float32, host, offsets[name])[...] = tfm.numpy() if name == "tfm" else inputs[name].numpy()
+    out = {"outputs": Tensor.zeros(OUT).contiguous().realize(), "next_state_feat_q": Tensor.zeros(STATE).contiguous().realize()}
+    split["run"](host=Tensor(host, device="NPY"), frame=Tensor(frames.numpy()[0]).realize(), big_frame=Tensor(frames.numpy()[1]).realize(),
+                 state_feat_q=expected["state_feat_q"], output_buffers=out)
+    for name in ("outputs", "next_state_feat_q"):
+      assert np.array_equal(out[name].numpy(), expected["output_buffers"][name].numpy()), name
+
+    # Exercise the LAN adapter against real compiled warps, including QCOM's split-frame signature.
+    from openpilot.sunnypilot.modeld_v2.model_adapters import NativeTinygradAdapter
+    for bundle, standalone_path in ((fused, warp_path), (split, split_path)):
+      with self.subTest(split="frame" in bundle["run"].input_names), \
+           mock.patch("openpilot.sunnypilot.modeld_v2.model_adapters.get_nv12_info", return_value=(CAM_W, CAM_H, CAM_H // 2, FRAME_SIZE)), \
+           mock.patch("openpilot.sunnypilot.modeld_v2.model_adapters.load_model", return_value=load_model(standalone_path, cache=False)) as loader:
+        adapter = NativeTinygradAdapter(bundle, CAM_W, CAM_H, "CPU", "CPU", "CPU")
+        adapter.reset_warmup_buffers()
+        adapter.prepare_lan_warp()  # startup must work before camera buffers are bound
+        for iteration in range(3):
+          camera = self.rng.integers(0, 256, (2, FRAME_SIZE), dtype=np.uint8)
+          # First use warmup arrays, then coherent VisionBuf-like buffers with changing addresses.
+          adapter.copy_frames({key: camera[i] if iteration == 0 else SimpleNamespace(data=memoryview(camera[i]))
+                               for i, key in enumerate(("img", "big_img"))})
+          matrix = tfm.numpy().copy()
+          matrix[:, 0, 2] = iteration
+          adapter.numpy_inputs["tfm"][:] = matrix
+          for name in HOST:
+            adapter.numpy_inputs[name][:] = iteration * 0.1
+          reference_image = warp(input_frame=Tensor(camera).realize(), M_inv=Tensor(matrix).realize()).realize()
+          assert np.array_equal(adapter.warp().numpy(), reference_image.numpy())
+          prior_state = adapter.input_queues["state_feat_q"].numpy().copy()
+          remote_output = object()
+          assert adapter.run(lambda result=remote_output: result) is remote_output
+          assert np.array_equal(adapter.input_queues["state_feat_q"].numpy(), prior_state)
+          reference = model_inputs(reference_image)
+          reference["state_feat_q"] = Tensor(prior_state).realize()
+          reference.update({name: Tensor(adapter.numpy_inputs[name].copy()).realize() for name in HOST})
+          native(**reference)
+          assert np.array_equal(adapter.run().numpy(), reference["output_buffers"]["outputs"].numpy())
+          assert np.array_equal(adapter.input_queues["state_feat_q"].numpy(), reference["output_buffers"]["next_state_feat_q"].numpy())
+        loader.assert_called_once()
+        adapter.reset_warmup_buffers()
+        assert not adapter.frame_inputs and not adapter._blob_cache
+        assert not np.any(adapter.input_queues["state_feat_q"].numpy())
 
   def test_tinygrad_api_the_loader_reads(self):
     import tinygrad.engine.jit as jit
