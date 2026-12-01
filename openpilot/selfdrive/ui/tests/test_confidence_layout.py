@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.cereal import log, messaging
 from openpilot.selfdrive.ui import UI_BORDER_SIZE
@@ -41,11 +41,13 @@ class TestConfidenceRoadLayout(unittest.TestCase):
       setattr(self.sm, field, dict.fromkeys(services, value))
     self.sm['modelV2'].meta.disengagePredictions.brakeDisengageProbs = [0.9]
     self.sm['modelV2'].meta.disengagePredictions.steerOverrideProbs = [0.9]
-    self.state = SimpleNamespace(sm=self.sm, started=True, started_frame=10, started_time=0.0,
+    self.state = SimpleNamespace(sm=self.sm, started=True, _started_frame=10, started_time=0.0,
                                  status=UIStatus.LAT_ONLY, model_confidence=True, torque_bar=False,
                                  developer_ui=DeveloperUiState.BOTH,
                                  onroad_brightness_handle_alerts=Mock())
     self.addCleanup(patch.stopall)
+    self.state.started_time = 0.0
+    self.state.received_since_started = lambda service: self.state.sm.recv_frame[service] > self.state._started_frame
     for module in (road, stock_alert, alerts, confidence, hud):
       patch.object(module, 'ui_state', self.state).start()
     patch.object(confidence.time, 'monotonic', return_value=10.0).start()
@@ -270,7 +272,7 @@ class TestConfidenceRoadLayout(unittest.TestCase):
       self.assertEqual(long.x + long.width, panel.x - stock_alert.ALERT_MARGIN - 230)
       self.assertGreaterEqual(long.y, self.view._content_rect.y)
       self.assertLessEqual(long.y + long.height, self.view._content_rect.y + self.view._content_rect.height)
-      current = self.alert.get_alert(self.sm)
+      current = stock_alert.get_alert(self.sm)
       self.assertEqual(bounds(long), bounds(self.alert._get_alert_rect(self.view._content_rect, current.size)))
 
   def test_alert_removal_restores_unobstructed_layout(self):

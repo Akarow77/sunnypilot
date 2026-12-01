@@ -6,7 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 import math
 
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.selfdrive.ui.mici.onroad.hud_renderer import HudRenderer, SET_SPEED_PERSISTENCE
 from openpilot.selfdrive.ui.sunnypilot.onroad.blind_spot_indicators import BlindSpotIndicators
@@ -43,7 +43,7 @@ class HudRendererSP(HudRenderer):
     if state == LanGpuState.DISABLED:
       super()._draw_model_source(rect)
       return
-    if ui_state.sm.recv_frame['selfdriveState'] < ui_state.started_frame:
+    if not ui_state.received_since_started('selfdriveState'):
       return
 
     loading = state == LanGpuState.CONNECTING
@@ -66,8 +66,7 @@ class HudRendererSP(HudRenderer):
     if alpha < 1e-2:
       return
 
-    pos = rl.Vector2(rect.x + rect.width - 10 - icon.width,
-                     rect.y + rect.height - 14 - (self._txt_wheel.height + icon.height) / 2)
+    pos = rl.Vector2(rect.x + 14, rect.y + rect.height - 10 - icon.height)
     rl.draw_texture_ex(icon, pos, 0.0, 1.0, rl.Color(255, 255, 255, int(255 * opacity * alpha)))
 
   def _has_blind_spot_detected(self) -> bool:

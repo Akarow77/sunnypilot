@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.cereal import messaging
 from openpilot.common.params import Params
@@ -51,12 +51,12 @@ class TestConfidenceInteraction(unittest.TestCase):
 
     # The actual SP parameter reader needs no running UI, network or CarParams.
     self.state = object.__new__(UIStateSP)
-    for name, value in dict(params=self.params, CP=None, CP_SP=None,
-                            has_longitudinal_control=False, has_icbm=False,
-                            chestnut_present=False, chestnut_active=False,
-                            chestnut_loading=False, chestnut_compiled=False,
-                            _sp_initialized=True, started=True, started_frame=10,
-                            status=UIStatus.LAT_ONLY, is_body=False).items():
+    for name, value in {'params': self.params, 'CP': None, 'CP_SP': None,
+                            'has_longitudinal_control': False, 'has_icbm': False,
+                            'chestnut_present': False, 'chestnut_active': False,
+                            'chestnut_loading': False, 'chestnut_compiled': False,
+                            '_sp_initialized': True, 'started': True, '_started_frame': 10,
+                            'status': UIStatus.LAT_ONLY, 'is_body': False}.items():
       setattr(self.state, name, value)
     self.state.is_offroad = lambda: False
     self.state.update_params()
@@ -72,6 +72,8 @@ class TestConfidenceInteraction(unittest.TestCase):
     predictions = self.state.sm['modelV2'].meta.disengagePredictions
     predictions.brakeDisengageProbs = [0.1]
     predictions.steerOverrideProbs = [0.2]
+    self.state.started_time = 0.0
+    self.state.received_since_started = lambda service: self.state.sm.recv_frame[service] > self.state._started_frame
     for module in (main, road, confidence, hud, visuals):
       patch.object(module, 'ui_state', self.state).start()
 

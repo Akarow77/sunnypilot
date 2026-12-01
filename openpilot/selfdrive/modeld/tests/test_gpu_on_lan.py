@@ -1,8 +1,48 @@
 import json
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 
 from openpilot.selfdrive.modeld.gpu_on_lan import parse_host, encode_infer_request, decode_infer_response, DEFAULT_PORT
+
+
+def test_model_dispatch_preserves_local_copy_and_remote_slices():
+  from openpilot.selfdrive.modeld.modeld import ModelState
+
+  model = object.__new__(ModelState)
+  model.vision_input_names = ['img', 'big_img']
+  model.frame_copy_size = 12
+  model.frames = np.zeros((2, 12), dtype=np.uint8)
+  model.npy = {name: np.zeros(shape, dtype=np.float32) for name, shape in
+               {'tfm': (2, 3, 3), 'desire': (8,), 'traffic_convention': (2,), 'action_t': (2,)}.items()}
+  model.prev_desire = np.zeros(8, dtype=np.float32)
+  model.input_queues, model.warp_inputs, model.outputs = {}, {}, {}
+  model.chestnut = False
+  model.output_slices = {'test': slice(0, 2)}
+  events = []
+  warped = object()
+  model.copy_inputs = Mock(side_effect=lambda: events.append('copy_inputs'))
+  model.run_warp = Mock(side_effect=lambda: events.append('warp') or warped)
+  model.run_model = Mock(side_effect=lambda **_: events.append('model'))
+  model.copy_outputs = Mock(side_effect=lambda: events.append('copy_outputs') or
+                            SimpleNamespace(numpy=lambda: np.array([[1., 2.]], dtype=np.float32)))
+  model.parser = SimpleNamespace(parse_outputs=lambda outputs: outputs)
+  frames = {key: np.arange(12, dtype=np.uint8) for key in model.vision_input_names}
+  transforms = dict.fromkeys(frames, np.eye(3, dtype=np.float32))
+  inputs = {'desire_pulse': np.zeros(8), 'traffic_convention': np.array([1., 0.]), 'action_t': np.array([0.2, 0.3])}
+  result = model.run(frames, transforms, inputs, lambda: events.append('enqueued'))
+  np.testing.assert_array_equal(result['test'], [[1., 2.]])
+  assert events == ['copy_inputs', 'warp', 'model', 'enqueued', 'copy_outputs']
+
+  events.clear()
+  def remote():
+    assert model.input_queues['new_img'] is warped
+    events.append('remote')
+    return np.array([8., 9., 10.]), {'test': slice(1, 3)}
+  result = model.run(frames, transforms, inputs, remote=remote)
+  np.testing.assert_array_equal(result['test'], [[9., 10.]])
+  assert events == ['copy_inputs', 'warp', 'remote']
 
 
 def test_parse_host():

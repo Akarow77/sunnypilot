@@ -1,15 +1,16 @@
 """Comma four style model confidence indicator for the 3X driving screen."""
 import math
 import time
-from itertools import pairwise
+import numpy as np
 
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.selfdrive.ui.sunnypilot.onroad.augmented_road_view import BORDER_COLORS_SP
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.widgets import Widget
+from openpilot.system.ui.lib.polygon import Gradient, draw_polygon
 
 CONFIDENCE_PANEL_WIDTH = 120
 MODEL_MAX_AGE = 0.5
@@ -18,18 +19,10 @@ _CIRCLE_POINTS = tuple((math.cos(i * math.tau / 48), math.sin(i * math.tau / 48)
 
 def draw_circle_gradient(center_x: float, center_y: float, radius: int, top: rl.Color, bottom: rl.Color) -> None:
   """Draw only the circle, preserving the translucent background around it."""
-  rl.rl_check_render_batch_limit(48 * 3)
-  rl.rl_set_texture(rl.rl_get_texture_id_default())
-  rl.rl_begin(rl.RL_TRIANGLES)
-  rl.rl_tex_coord2f(0.0, 0.0)
-  for current, following in pairwise(_CIRCLE_POINTS):
-    for dx, dy in ((0.0, 0.0), following, current):
-      mix = (dy + 1.0) / 2.0
-      rl.rl_color4ub(*(round(a + (b - a) * mix) for a, b in
-                       ((top.r, bottom.r), (top.g, bottom.g), (top.b, bottom.b), (top.a, bottom.a))))
-      rl.rl_vertex2f(center_x + dx * radius, center_y + dy * radius)
-  rl.rl_end()
-  rl.rl_set_texture(0)
+  screen = rl.Rectangle(0, 0, gui_app.width, gui_app.height)
+  gradient = Gradient(start=(0, 1 - (center_y - radius) / gui_app.height), end=(0, 1 - (center_y + radius) / gui_app.height),
+                      colors=[bottom, top], stops=[0.0, 1.0])
+  draw_polygon(screen, np.asarray(_CIRCLE_POINTS, dtype=np.float32) * radius + (center_x, center_y), gradient=gradient)
 
 
 def model_confidence(status: UIStatus, brake_probs, steer_probs) -> float | None:
@@ -45,7 +38,7 @@ def model_confidence(status: UIStatus, brake_probs, steer_probs) -> float | None
 
 def confidence_colors(value: float, status: UIStatus) -> tuple[rl.Color, rl.Color]:
   if status == UIStatus.DISENGAGED:
-    return rl.Color(50, 50, 50, 255), rl.Color(13, 13, 13, 255)
+    return rl.Color(102, 102, 102, 255), rl.Color(26, 26, 26, 255)
   if status in (UIStatus.LAT_ONLY, UIStatus.LONG_ONLY):
     color = BORDER_COLORS_SP[status]
     return color, color
@@ -61,20 +54,20 @@ def confidence_colors(value: float, status: UIStatus) -> tuple[rl.Color, rl.Colo
 class ModelConfidenceRenderer(Widget):
   def __init__(self):
     super().__init__()
-    self._confidence_filter = FirstOrderFilter(-0.5, 0.5, 1 / gui_app.target_fps)
+    self._confidence_filter = FirstOrderFilter(0.0, 0.5, 1 / gui_app.target_fps)
     self._has_value = False
-    self._started_frame = None
+    self._started_time = None
     self.set_enabled(False)  # Display only; touches still belong to the road view.
 
   def _reset(self):
     self._has_value = False
-    self._confidence_filter.x = -0.5
+    self._confidence_filter.x = 0.0
 
   def _update_state(self):
     sm = ui_state.sm
-    if self._started_frame != ui_state.started_frame:
+    if self._started_time != ui_state.started_time:
       self._reset()
-      self._started_frame = ui_state.started_frame
+      self._started_time = ui_state.started_time
 
     # A frozen or malformed prediction must never leave a high confidence dot onscreen.
     if not ui_state.model_confidence or not ui_state.started:
@@ -84,18 +77,17 @@ class ModelConfidenceRenderer(Widget):
     # UIStateSP.update_status uses MADS even for ENGAGED, OVERRIDE and DISENGAGED.
     # Neither state source may be stale when selecting a color or animation.
     for service in ('selfdriveState', 'selfdriveStateSP'):
-      if (not sm.valid[service] or not sm.alive[service] or sm.recv_frame[service] <= ui_state.started_frame or
+      if (not sm.valid[service] or not sm.alive[service] or not ui_state.received_since_started(service) or
           not 0 <= now - sm.recv_time[service] <= MODEL_MAX_AGE):
         self._reset()
         return
     if ui_state.status == UIStatus.DISENGAGED:
-      # The four animates out with this target, independent of model confidence.
-      # Rendering clamps at the bottom to keep the user's always-visible marker.
-      self._confidence_filter.update(-0.5)
+      # Like the four, rest at the bottom independently of model confidence.
+      self._confidence_filter.update(0.0)
       self._has_value = True
       return
     service = 'modelV2'
-    if (not sm.valid[service] or not sm.alive[service] or sm.recv_frame[service] <= ui_state.started_frame or
+    if (not sm.valid[service] or not sm.alive[service] or not ui_state.received_since_started(service) or
         not 0 <= now - sm.recv_time[service] <= MODEL_MAX_AGE):
       self._reset()
       return

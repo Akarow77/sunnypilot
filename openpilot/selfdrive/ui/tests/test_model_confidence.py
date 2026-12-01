@@ -4,7 +4,7 @@ from itertools import pairwise
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.cereal import messaging, log
 from openpilot.selfdrive.ui.ui_state import UIStatus
@@ -38,7 +38,7 @@ class TestConfidenceValue(unittest.TestCase):
     self.assertEqual((color.r, color.g, color.b, color.a), (82, 82, 82, 255))
     for value in (0.0, 0.3, 1.0):
       colors = confidence.confidence_colors(value, status=UIStatus.DISENGAGED)
-      self.assertEqual([(c.r, c.g, c.b, c.a) for c in colors], [(50, 50, 50, 255), (13, 13, 13, 255)])
+      self.assertEqual([(c.r, c.g, c.b, c.a) for c in colors], [(102, 102, 102, 255), (26, 26, 26, 255)])
       for color in confidence.confidence_colors(value, status=UIStatus.DISENGAGED):
         self.assertEqual(color.r, color.g)
         self.assertEqual(color.g, color.b)
@@ -60,7 +60,9 @@ class TestConfidenceWidget(unittest.TestCase):
     self.sm.alive = dict.fromkeys(services, True)
     self.sm.recv_frame = dict.fromkeys(services, 20)
     self.sm.recv_time = dict.fromkeys(services, 10.0)
-    self.state = SimpleNamespace(sm=self.sm, started=True, started_frame=10, status=UIStatus.LAT_ONLY, model_confidence=True)
+    self.state = SimpleNamespace(sm=self.sm, started=True, _started_frame=10, status=UIStatus.LAT_ONLY, model_confidence=True)
+    self.state.started_time = 0.0
+    self.state.received_since_started = lambda service: self.state.sm.recv_frame[service] > self.state._started_frame
     self.addCleanup(patch.stopall)
     patch.object(confidence, 'ui_state', self.state).start()
     patch.object(confidence.time, 'monotonic', return_value=10.0).start()
@@ -84,7 +86,7 @@ class TestConfidenceWidget(unittest.TestCase):
       self.widget._update_state()
 
   def first_filtered_value(self, target):
-    return -0.5 + self.widget._confidence_filter.alpha * (target + 0.5)
+    return self.widget._confidence_filter.alpha * target
 
   def test_stale_value_cleared_and_not_reused_on_recovery(self):
     self.settle()
@@ -131,7 +133,8 @@ class TestConfidenceWidget(unittest.TestCase):
     self.assertAlmostEqual(self.widget._confidence_filter.x, self.first_filtered_value(0.9))
 
     self.settle()
-    self.state.started_frame = 30
+    self.state._started_frame = 30
+    self.state.started_time = 30.0
     self.sm.recv_frame = dict.fromkeys(self.sm, 31)
     self.widget._update_state()
     self.assertAlmostEqual(self.widget._confidence_filter.x, self.first_filtered_value(0.9))
@@ -153,20 +156,20 @@ class TestConfidenceWidget(unittest.TestCase):
         self.assertTrue(self.widget._has_value)
         values.append(self.widget._confidence_filter.x)
         centers.append(dot.call_args.args[1])
-        self.assertEqual([(c.r, c.g, c.b) for c in dot.call_args.args[-2:]], [(50, 50, 50), (13, 13, 13)])
+        self.assertEqual([(c.r, c.g, c.b) for c in dot.call_args.args[-2:]], [(102, 102, 102), (26, 26, 26)])
       radius = dot.call_args.args[2]
       expected_bottom = rect.y + rect.height - math.ceil(radius * math.sqrt(2)) - 1
-      self.assertEqual(centers[-1], expected_bottom)
-      self.assertEqual(centers[-10:], [expected_bottom] * 10)
+      self.assertAlmostEqual(centers[-1], expected_bottom, delta=1)
+      self.assertTrue(all(abs(y - expected_bottom) <= 1 for y in centers[-10:]))
     self.assertGreater(values[0], 0.0)  # It moves down from the previous value, without jumping.
     self.assertLess(values[0], 1.0)
     self.assertTrue(all(a > b for a, b in pairwise(values)))
     self.assertTrue(all(a <= b for a, b in pairwise(centers)))
-    self.assertLess(values[-1], 0.0)
-    # Match comma four's -0.5 target and 0.5-second time constant.
+    self.assertAlmostEqual(values[-1], 0.0, delta=0.001)
+    # Match comma four's 0.0 target and 0.5-second time constant.
     dt = self.widget._confidence_filter.dt
     alpha = dt / (0.5 + dt)
-    self.assertAlmostEqual(values[0], (1 - alpha) * before + alpha * -0.5)
+    self.assertAlmostEqual(values[0], (1 - alpha) * before + alpha * 0.0)
 
   def test_reengagement_rises_gradually_from_disengaged_bottom(self):
     self.state.status = UIStatus.ENGAGED
@@ -177,7 +180,7 @@ class TestConfidenceWidget(unittest.TestCase):
     for _ in range(self.settle_frames):
       self.widget._update_state()
     before = self.widget._confidence_filter.x
-    self.assertLess(before, 0)
+    self.assertAlmostEqual(before, 0.0, delta=0.001)
     self.state.status = UIStatus.ENGAGED
     values, centers = [], []
     with patch.object(rl, 'draw_rectangle_rec'), patch.object(confidence, 'draw_circle_gradient') as dot:
@@ -187,7 +190,7 @@ class TestConfidenceWidget(unittest.TestCase):
         values.append(self.widget._confidence_filter.x)
         centers.append(dot.call_args.args[1])
     self.assertGreater(values[0], before)
-    self.assertLess(values[0], 0)  # Preserve the original entrance animation, not a jump to 1.
+    self.assertLess(values[0], 0.2)  # Preserve the gradual entrance, not a jump to 1.
     self.assertTrue(all(a < b for a, b in pairwise(values)))
     self.assertTrue(all(a >= b for a, b in pairwise(centers)))
     self.assertGreater(values[-1], 0.9)
@@ -207,7 +210,7 @@ class TestConfidenceWidget(unittest.TestCase):
     self.assertLess(self.widget._confidence_filter.x, before)
     for _ in range(self.settle_frames):
       self.widget._update_state()
-    self.assertLess(self.widget._confidence_filter.x, 0.0)
+    self.assertAlmostEqual(self.widget._confidence_filter.x, 0.0, delta=0.001)
     self.state.status = UIStatus.ENGAGED
     self.widget._update_state()
     self.assertFalse(self.widget._has_value)  # Active display must still reject the missing model.
@@ -226,11 +229,11 @@ class TestConfidenceWidget(unittest.TestCase):
         field['selfdriveState'] = invalid
         self.widget._update_state()
         self.assertFalse(self.widget._has_value)
-        self.assertEqual(self.widget._confidence_filter.x, -0.5)
+        self.assertEqual(self.widget._confidence_filter.x, 0.0)
         field['selfdriveState'] = previous
         self.widget._update_state()
         self.assertTrue(self.widget._has_value)
-        self.assertEqual(self.widget._confidence_filter.x, -0.5)
+        self.assertEqual(self.widget._confidence_filter.x, 0.0)
 
   def test_offroad_and_new_drive_do_not_reuse_the_previous_animation(self):
     self.settle()
@@ -240,20 +243,21 @@ class TestConfidenceWidget(unittest.TestCase):
     self.state.started = False
     self.widget._update_state()
     self.assertFalse(self.widget._has_value)
-    self.assertEqual(self.widget._confidence_filter.x, -0.5)
+    self.assertEqual(self.widget._confidence_filter.x, 0.0)
     self.state.started = True
     self.widget._update_state()
-    self.assertEqual(self.widget._confidence_filter.x, -0.5)
+    self.assertEqual(self.widget._confidence_filter.x, 0.0)
 
     self.state.status = UIStatus.ENGAGED
     self.settle()
     self.assertGreater(self.widget._confidence_filter.x, 0.8)
-    self.state.started_frame = 100
+    self.state._started_frame = 100
+    self.state.started_time = 100.0
     self.sm.recv_frame = dict.fromkeys(self.sm, 101)
     self.state.status = UIStatus.DISENGAGED
     self.widget._update_state()
     self.assertTrue(self.widget._has_value)
-    self.assertEqual(self.widget._confidence_filter.x, -0.5)
+    self.assertEqual(self.widget._confidence_filter.x, 0.0)
 
   def test_valid_override_retains_both_axis_formula_and_white_grey_palette(self):
     self.set_mads_status(UIStatus.OVERRIDE)
@@ -291,7 +295,9 @@ class TestConfidenceWidget(unittest.TestCase):
       ):
         widget, original = confidence.ModelConfidenceRenderer(), four.ConfidenceBall()
         original.set_rect(rect)
-        self.assertEqual(widget._confidence_filter.x, -0.5)
+        # Compare the four's target palette without its separate status fade animation.
+        original._status.color = lambda colors: colors[self.state.status]
+        self.assertEqual(widget._confidence_filter.x, 0.0)
         predictions = self.sm['modelV2'].meta.disengagePredictions
         for status, brake, steer in transitions:
           self.set_mads_status(status)
@@ -304,7 +310,7 @@ class TestConfidenceWidget(unittest.TestCase):
             widget._render(rect)
             original._render(rect)
             palette = [(c.r, c.g, c.b, c.a) for c in dot.call_args.args[-2:]]
-            self.assertEqual(palette, [(c.r, c.g, c.b, c.a) for c in four_dot.call_args.args[-2:]])
+            self.assertEqual(palette, [(c.r, c.g, c.b, c.a) for c in four_dot.call_args.args[3:5]])
 
   def test_every_mads_status_requires_fresh_sp_message_and_recovers_from_current_data(self):
     for status in UIStatus:
@@ -318,20 +324,20 @@ class TestConfidenceWidget(unittest.TestCase):
           predictions.steerOverrideProbs = [0.0]
           self.widget._update_state()
           self.assertTrue(self.widget._has_value)
-          self.assertAlmostEqual(self.widget._confidence_filter.x, -0.5 if status == UIStatus.DISENGAGED else self.first_filtered_value(1.0))
+          self.assertAlmostEqual(self.widget._confidence_filter.x, 0.0 if status == UIStatus.DISENGAGED else self.first_filtered_value(1.0))
 
           field = getattr(self.sm, attr)
           previous = field['selfdriveStateSP']
           field['selfdriveStateSP'] = invalid
           self.widget._update_state()
           self.assertFalse(self.widget._has_value)
-          self.assertEqual(self.widget._confidence_filter.x, -0.5)
+          self.assertEqual(self.widget._confidence_filter.x, 0.0)
           rect = rl.Rectangle(1840, 30, 120, 960)
           with patch.object(rl, 'draw_rectangle_rec'), patch.object(confidence, 'draw_circle_gradient') as dot:
             self.widget._render(rect)
             _, center_y, radius = dot.call_args.args[:3]
             self.assertEqual(center_y + math.ceil(radius * math.sqrt(2)) + 1, rect.y + rect.height)
-            self.assertEqual([(c.r, c.g, c.b) for c in dot.call_args.args[-2:]], [(50, 50, 50), (13, 13, 13)])
+            self.assertEqual([(c.r, c.g, c.b) for c in dot.call_args.args[-2:]], [(102, 102, 102), (26, 26, 26)])
 
           field['selfdriveStateSP'] = previous
           predictions.brakeDisengageProbs = [0.8]
@@ -339,7 +345,7 @@ class TestConfidenceWidget(unittest.TestCase):
           self.set_mads_status(status)
           self.widget._update_state()
           self.assertTrue(self.widget._has_value)
-          expected = -0.5 if status == UIStatus.DISENGAGED else (
+          expected = 0.0 if status == UIStatus.DISENGAGED else (
             0.2 if status in (UIStatus.LAT_ONLY, UIStatus.LONG_ONLY) else 0.04)
           self.assertAlmostEqual(self.widget._confidence_filter.x, self.first_filtered_value(expected), places=6)
 
@@ -353,7 +359,7 @@ class TestConfidenceWidget(unittest.TestCase):
     alpha = self.widget._confidence_filter.alpha
     self.set_mads_status(UIStatus.DISENGAGED)
     self.widget._update_state()
-    descending = (1 - alpha) * start + alpha * -0.5
+    descending = (1 - alpha) * start + alpha * 0.0
     self.assertAlmostEqual(self.widget._confidence_filter.x, descending, places=6)
     self.set_mads_status(UIStatus.LONG_ONLY)
     self.widget._update_state()

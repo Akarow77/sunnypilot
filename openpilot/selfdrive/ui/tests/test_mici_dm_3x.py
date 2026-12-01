@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.cereal import log
 from openpilot.selfdrive.ui.mici.onroad import driver_state as four_dm
@@ -33,8 +33,10 @@ class FakeSubMaster(dict):
 class TestCommaFourDMOnThreeX(unittest.TestCase):
   def setUp(self):
     self.sm = FakeSubMaster()
-    self.ui = SimpleNamespace(sm=self.sm, started=True, started_frame=100,
+    self.ui = SimpleNamespace(sm=self.sm, started=True, _started_frame=100,
                               status=UIStatus.LAT_ONLY, always_on_dm=False, model_confidence=False, rocket_fuel=False)
+    self.ui.started_time = 0.0
+    self.ui.received_since_started = lambda service: self.ui.sm.recv_frame[service] > self.ui._started_frame
     for module in (four_dm, three_dm, stock_three_dm):
       patcher = patch.object(module, "ui_state", self.ui)
       patcher.start()
@@ -42,6 +44,9 @@ class TestCommaFourDMOnThreeX(unittest.TestCase):
     texture = patch.object(four_dm.gui_app, "texture", side_effect=lambda path, w, h: SimpleNamespace(width=w, height=h))
     texture.start()
     self.addCleanup(texture.stop)
+    glow = patch.object(four_dm, "glow_highlight_texture", return_value=SimpleNamespace(width=52, height=52))
+    glow.start()
+    self.addCleanup(glow.stop)
     self.bottom_offset = patch.object(three_dm, "get_bottom_dev_ui_offset", return_value=0).start()
     self.addCleanup(patch.stopall)
     self.clock = patch.object(three_dm.time, "monotonic", return_value=1000.0).start()
@@ -112,7 +117,8 @@ class TestCommaFourDMOnThreeX(unittest.TestCase):
     self.sm["driverMonitoringState"].visionPolicyState.pose.yaw = 0.4
     for _ in range(20):
       self.frame()
-    self.ui.started_frame = 200
+    self.ui._started_frame = 200
+    self.ui.started_time = 200.0
     self.sm.recv_frame = dict.fromkeys(self.sm, 201)
     self.sm["driverMonitoringState"].visionPolicyState.pose.yaw = 0.0
     self.frame()
@@ -169,7 +175,10 @@ class TestCommaFourDMOnThreeX(unittest.TestCase):
         self.sm["selfdriveState"].alertSize = four_dm.AlertSize.none
         self.frame()
         self.assertTrue(stock.is_visible)
-        self.assertGreater(self.draw_plain.call_args.args[-1].a, 0)
+        person = self.renderer._driver_state_renderer._dm_person
+      person_draws = [call for call in self.draw_plain.call_args_list if call.args[0] is person]
+      self.assertTrue(person_draws)
+      self.assertGreater(person_draws[-1].args[-1].a, 0)
 
   def test_rhd_and_developer_ui_avoid_confidence_panel(self):
     self.frame()

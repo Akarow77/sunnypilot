@@ -7,7 +7,7 @@ See the LICENSE.md file in the root directory for more details.
 import math
 import time
 
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.selfdrive.ui import UI_BORDER_SIZE
 from openpilot.selfdrive.ui.mici.onroad.driver_state import AlertSize, DriverStateRenderer
@@ -28,7 +28,7 @@ class DriverStateRendererSP(Widget):
     super().__init__()
     self._driver_state_renderer = DriverStateRenderer()
     self._data_valid = False
-    self._started_frame = None
+    self._started_time = None
     self.set_enabled(False)
 
   def _reset(self):
@@ -48,12 +48,12 @@ class DriverStateRendererSP(Widget):
 
   def _update_state(self):
     sm = ui_state.sm
-    if self._started_frame != ui_state.started_frame:
+    if self._started_time != ui_state.started_time:
       self._reset()
-      self._started_frame = ui_state.started_frame
+      self._started_time = ui_state.started_time
     now = time.monotonic()
     self._data_valid = ui_state.started and all(
-      sm.valid[service] and sm.alive[service] and sm.recv_frame[service] > ui_state.started_frame and
+      sm.valid[service] and sm.alive[service] and ui_state.received_since_started(service) and
       0 <= now - sm.recv_time[service] <= DM_MAX_AGE
       for service in DM_SERVICES
     )
