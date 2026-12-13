@@ -36,11 +36,9 @@ class DriverStateRendererSP(Widget):
     renderer.set_should_draw(False)
     renderer._is_active = False
     renderer._face_detected = False
-    renderer._looking_center = False
     renderer._awareness_unfull = False
     renderer._fade_filter.x = 0.0
     renderer._color_fade_filter.x = 1.0
-    renderer._looking_center_filter.x = 0.0
     # Do not blend a new drive or recovered stream with the previous pose.
     for f in (renderer._pitch_filter, renderer._yaw_filter, renderer._rotation_filter):
       f.x = 0.0
