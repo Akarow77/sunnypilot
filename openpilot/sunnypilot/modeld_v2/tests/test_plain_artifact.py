@@ -115,7 +115,7 @@ class TestPlainArtifact(OpenpilotTestCase):
 
     def native(new_img, desire, traffic_convention, state_feat_q, output_buffers):
       feat = state_feat_q.mean(axis=0).reshape(1, 16) + new_img.float().mean() + desire.sum() + traffic_convention[0]
-      # The adapter aliases next_state_feat_q to its input; finish the shift before writing it back.
+      # Keep current and next state distinct across consecutive local and remote frames.
       next_state = state_feat_q[1:].cat(feat * 2).contiguous().realize()
       Tensor.realize(output_buffers["outputs"].assign((feat @ self.weights + self.bias).relu()),
                      output_buffers["next_state_feat_q"].assign(next_state))
@@ -187,14 +187,19 @@ class TestPlainArtifact(OpenpilotTestCase):
           reference_image = warp(input_frame=Tensor(camera).realize(), M_inv=Tensor(matrix).realize()).realize()
           assert np.array_equal(adapter.warp().numpy(), reference_image.numpy())
           prior_state = adapter.input_queues["state_feat_q"].numpy().copy()
+          current, following = adapter.input_queues["state_feat_q"], adapter.outputs["next_state_feat_q"]
+          assert current._buffer() is not following._buffer()
           remote_output = object()
           assert adapter.run(lambda result=remote_output: result) is remote_output
+          assert adapter.input_queues["state_feat_q"] is current
           assert np.array_equal(adapter.input_queues["state_feat_q"].numpy(), prior_state)
           reference = model_inputs(reference_image)
           reference["state_feat_q"] = Tensor(prior_state).realize()
           reference.update({name: Tensor(adapter.numpy_inputs[name].copy()).realize() for name in HOST})
           native(**reference)
           assert np.array_equal(adapter.run().numpy(), reference["output_buffers"]["outputs"].numpy())
+          assert adapter.input_queues["state_feat_q"] is following
+          assert adapter.outputs["next_state_feat_q"] is current
           assert np.array_equal(adapter.input_queues["state_feat_q"].numpy(), reference["output_buffers"]["next_state_feat_q"].numpy())
         loader.assert_called_once()
         adapter.reset_warmup_buffers()

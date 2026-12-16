@@ -17,7 +17,9 @@ def test_model_dispatch_preserves_local_copy_and_remote_slices():
   model.npy = {name: np.zeros(shape, dtype=np.float32) for name, shape in
                {'tfm': (2, 3, 3), 'desire': (8,), 'traffic_convention': (2,), 'action_t': (2,)}.items()}
   model.prev_desire = np.zeros(8, dtype=np.float32)
-  model.input_queues, model.warp_inputs, model.outputs = {}, {}, {}
+  current, following = object(), object()
+  model.state_pairs = {'state': 'next_state'}
+  model.input_queues, model.warp_inputs, model.outputs = {'state': current}, {}, {'next_state': following}
   model.chestnut = False
   model.output_slices = {'test': slice(0, 2)}
   events = []
@@ -34,6 +36,7 @@ def test_model_dispatch_preserves_local_copy_and_remote_slices():
   result = model.run(frames, transforms, inputs, lambda: events.append('enqueued'))
   np.testing.assert_array_equal(result['test'], [[1., 2.]])
   assert events == ['copy_inputs', 'warp', 'model', 'enqueued', 'copy_outputs']
+  assert model.input_queues['state'] is following and model.outputs['next_state'] is current
 
   events.clear()
   def remote():
@@ -43,6 +46,11 @@ def test_model_dispatch_preserves_local_copy_and_remote_slices():
   result = model.run(frames, transforms, inputs, remote=remote)
   np.testing.assert_array_equal(result['test'], [[9., 10.]])
   assert events == ['copy_inputs', 'warp', 'remote']
+  assert model.input_queues['state'] is following and model.outputs['next_state'] is current
+
+  # A local frame following LAN fallback resumes with the last local state.
+  model.run(frames, transforms, inputs)
+  assert model.input_queues['state'] is current and model.outputs['next_state'] is following
 
 
 def test_parse_host():

@@ -120,7 +120,7 @@ class TestCommaFourDMOnThreeX(unittest.TestCase):
     self.ui._started_frame = 200
     self.ui.started_time = 200.0
     self.sm.recv_frame = dict.fromkeys(self.sm, 201)
-    self.sm["driverMonitoringState"].visionPolicyState.pose.yaw = 0.0
+    self.sm["driverMonitoringState"].visionPolicyState.pose.yaw = four_dm.NATURAL_YAW
     self.frame()
     self.assertAlmostEqual(self.renderer._driver_state_renderer._rotation_filter.x, 90.0)
 
@@ -132,13 +132,14 @@ class TestCommaFourDMOnThreeX(unittest.TestCase):
 
   def test_nonfinite_pose_recovers_without_poisoned_filters(self):
     vision = self.sm["driverMonitoringState"].visionPolicyState
+    vision.pose.yaw = four_dm.NATURAL_YAW
     for field in ("pitch", "yaw"):
       for bad in (math.nan, math.inf, -math.inf):
         with self.subTest(field=field, bad=bad):
           setattr(vision.pose, field, bad)
           self.frame()
           self.assertFalse(self.renderer._data_valid)
-          setattr(vision.pose, field, 0.0)
+          setattr(vision.pose, field, four_dm.NATURAL_YAW if field == "yaw" else 0.0)
           self.frame()
           self.assertTrue(self.renderer._data_valid)
           actual = self.renderer._driver_state_renderer
