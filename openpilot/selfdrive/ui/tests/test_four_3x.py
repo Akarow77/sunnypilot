@@ -9,7 +9,7 @@ import raylib_nb as rl
 from openpilot.cereal import log, messaging
 from openpilot.selfdrive.ui.mici.onroad import long_indicator
 from openpilot.selfdrive.ui.onroad import augmented_road_view as road
-from openpilot.selfdrive.ui.sunnypilot.onroad import alert_renderer, four, hud_renderer
+from openpilot.selfdrive.ui.sunnypilot.onroad import alert_renderer, augmented_road_view, four, hud_renderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.developer_ui import DeveloperUiState
 from openpilot.selfdrive.ui.sunnypilot.ui_state import DrivingIconSize, DrivingLayout
 from openpilot.selfdrive.ui.ui_state import UIStatus
@@ -33,7 +33,7 @@ class TestFour3X(unittest.TestCase):
                                  driving_icon_size=DrivingIconSize.MEDIUM,
                                  received_since_started=lambda k: self.sm.recv_frame[k] > 5)
     self.addCleanup(patch.stopall)
-    for module in (road, four, hud_renderer, alert_renderer):
+    for module in (road, augmented_road_view, four, hud_renderer, alert_renderer):
       patch.object(module, 'ui_state', self.state).start()
     patch.object(four.time, 'monotonic', return_value=10.0).start()
     self.alert = patch.object(four, 'get_alert', return_value=None).start()
@@ -122,6 +122,39 @@ class TestFour3X(unittest.TestCase):
     h._draw_four_header(self.rect)
     self.assertEqual(h.speed_renderer.render.call_count, len(styles))
     self.assertEqual(h._draw_set_speed.call_count, len(styles))
+
+  def test_bottom_fade_is_lighter_only_for_compact_and_split(self):
+    view = augmented_road_view.AugmentedRoadViewSP()
+    view._fade_alpha_filter.update = Mock(return_value=1.0)
+    for layout in DrivingLayout:
+      self.state.driving_layout = layout
+      self.state.torque_bar = True
+      rl.draw_rectangle_gradient_v.reset_mock()
+      view.update_fade_out_bottom_overlay(self.rect)
+      bottom = [call.args[-1].a for call in rl.draw_rectangle_gradient_v.call_args_list]
+      self.assertEqual(bottom, [20, 110, 210] if layout == DrivingLayout.CLASSIC else [5, 29, 56])
+      self.state.torque_bar = False
+      rl.draw_rectangle_gradient_v.reset_mock()
+      view.update_fade_out_bottom_overlay(self.rect)
+      rl.draw_rectangle_gradient_v.assert_not_called()
+
+  def test_light_header_only_shades_the_right_edge_for_visible_telemetry(self):
+    hud = object.__new__(hud_renderer.HudRendererSP)
+    hud._rect = self.rect
+    hud.is_cruise_available = False
+    hud.speed_renderer = Mock(speed=100.0)
+    for layout in (DrivingLayout.COMPACT, DrivingLayout.SPLIT):
+      self.state.driving_layout = layout
+      for mode in DeveloperUiState:
+        self.state.developer_ui = mode
+        rl.draw_rectangle_gradient_v.reset_mock()
+        rl.draw_rectangle_gradient_h.reset_mock()
+        hud._draw_four_header(self.rect)
+        self.assertEqual([c.args[-2].a for c in rl.draw_rectangle_gradient_v.call_args_list], [56, 45, 37, 12])
+        if mode in (DeveloperUiState.RIGHT, DeveloperUiState.BOTH):
+          self.assertEqual(rl.draw_rectangle_gradient_h.call_args.args[-1].a, 44)
+        else:
+          rl.draw_rectangle_gradient_h.assert_not_called()
 
   def test_status_keeps_mads_distinctions_and_rotates_with_steering(self):
     for status, expected, bright in [(UIStatus.ENGAGED, (0, 255, 64), True), (UIStatus.LAT_ONLY, (0, 200, 200), True),

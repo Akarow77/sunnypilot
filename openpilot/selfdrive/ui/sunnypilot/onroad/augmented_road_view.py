@@ -17,6 +17,7 @@ BORDER_COLORS_SP = {
 # (start, end) as fractions of the fade height, (start, end) alpha; eases in like onroad_fade.png's center
 FADE_HEIGHT = 0.3
 FADE_BANDS = ((0.0, 0.4, 0, 20), (0.4, 0.75, 20, 110), (0.75, 1.0, 110, 210))
+LIGHT_FADE_SCALE = 56 / 210
 
 
 class AugmentedRoadViewSP:
@@ -30,7 +31,12 @@ class AugmentedRoadViewSP:
       # the device UI renders in software: a full-screen texture blend drops tizi from 20 to 10 fps
       h = _content_rect.height * FADE_HEIGHT
       y = _content_rect.y + _content_rect.height - h
+      # Scale the animated alpha only in Compact and Split. Classic keeps its original fade.
+      light = bool(ui_state.driving_layout)
       for f0, f1, a0, a1 in FADE_BANDS:
         y0, y1 = int(y + h * f0), int(y + h * f1)
+        a0, a1 = int(a0 * fade_alpha), int(a1 * fade_alpha)
+        if light:
+          a0, a1 = round(a0 * LIGHT_FADE_SCALE), round(a1 * LIGHT_FADE_SCALE)
         rl.draw_rectangle_gradient_v(int(_content_rect.x), y0, int(_content_rect.width), y1 - y0,
-                                     rl.Color(0, 0, 0, int(a0 * fade_alpha)), rl.Color(0, 0, 0, int(a1 * fade_alpha)))
+                                     rl.Color(0, 0, 0, a0), rl.Color(0, 0, 0, a1))

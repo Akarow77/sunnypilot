@@ -28,6 +28,10 @@ from openpilot.system.ui.lib.text_measure import measure_text_cached
 
 SLA_ACTIVE_COLOR = rl.Color(0x91, 0x9b, 0x95, 0xff)
 
+# Compact and Split keep the camera visible behind the original 3X text.
+HEADER_FADE_BANDS = ((0, 175, 56, 45), (175, 268, 45, 37), (268, 382, 37, 12), (382, 455, 12, 0))
+DEVELOPER_FADE_COLOR = rl.Color(0, 0, 0, 44)
+
 
 class HudRendererSP(HudRenderer):
   def __init__(self):
@@ -145,8 +149,8 @@ class HudRendererSP(HudRenderer):
     if ui_state.developer_ui in (DeveloperUiState.RIGHT, DeveloperUiState.BOTH):
       # Fade behind the numbers without adding a solid panel or reducing the viewport.
       fade_width = 440 + (CONFIDENCE_PANEL_WIDTH if ui_state.model_confidence else 0)
-      rl.draw_rectangle_gradient_h(x + w - fade_width, y, fade_width, int(self.rect.height), rl.BLANK, rl.Color(0, 0, 0, 185))
-    for top, bottom, a0, a1 in ((0, 175, 185, 149), (175, 268, 149, 122), (268, 382, 122, 38), (382, 455, 38, 0)):
+      rl.draw_rectangle_gradient_h(x + w - fade_width, y, fade_width, int(self.rect.height), rl.BLANK, DEVELOPER_FADE_COLOR)
+    for top, bottom, a0, a1 in HEADER_FADE_BANDS:
       rl.draw_rectangle_gradient_v(x, y + top, w, bottom - top, rl.Color(0, 0, 0, a0), rl.Color(0, 0, 0, a1))
     if self.is_cruise_available and math.isfinite(self.set_speed) and math.isfinite(self.speed_cluster):
       self._draw_set_speed(rect)
