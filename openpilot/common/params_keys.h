@@ -189,6 +189,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ModelRunnerTypeCache", {CLEAR_ON_ONROAD_TRANSITION, INT}},
     {"ModelConfidence", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"DrivingLayout", {PERSISTENT | BACKUP, INT, "2"}},
+    {"DrivingIconSize", {PERSISTENT | BACKUP, INT, "1"}},
     {"OffroadMode", {CLEAR_ON_MANAGER_START, BOOL}},
     {"Offroad_TiciSupport", {CLEAR_ON_MANAGER_START, JSON}},
     {"OnroadScreenOffBrightness", {PERSISTENT | BACKUP, INT, "0"}},

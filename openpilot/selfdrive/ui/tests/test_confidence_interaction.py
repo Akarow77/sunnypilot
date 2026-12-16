@@ -13,7 +13,7 @@ from openpilot.selfdrive.ui.layouts import main
 from openpilot.selfdrive.ui.onroad import augmented_road_view as road
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings import visuals
 from openpilot.selfdrive.ui.sunnypilot.onroad import confidence, hud_renderer as hud
-from openpilot.selfdrive.ui.sunnypilot.ui_state import DrivingLayout, UIStateSP
+from openpilot.selfdrive.ui.sunnypilot.ui_state import DrivingIconSize, DrivingLayout, UIStateSP
 from openpilot.selfdrive.ui.ui_state import UIStatus
 from openpilot.system.ui.lib.application import MouseEvent, MousePos, gui_app
 from openpilot.system.ui.sunnypilot.widgets import list_view as sp_list, toggle as sp_toggle
@@ -59,7 +59,8 @@ class TestConfidenceInteraction(unittest.TestCase):
                             'status': UIStatus.LAT_ONLY, 'is_body': False}.items():
       setattr(self.state, name, value)
     self.state.is_offroad = lambda: False
-    self.assertEqual(self.params.get("DrivingLayout", return_default=True), DrivingLayout.FOUR_MEDIUM)
+    self.assertEqual(self.params.get("DrivingLayout", return_default=True), DrivingLayout.SPLIT)
+    self.assertEqual(self.params.get("DrivingIconSize", return_default=True), DrivingIconSize.MEDIUM)
     self.params.put("DrivingLayout", 0, block=True)  # test the classic gauge and sidebar independently
     self.state.update_params()
 
@@ -199,25 +200,75 @@ class TestConfidenceInteraction(unittest.TestCase):
     self.state.has_longitudinal_control = True
     self.assertEqual(self.state.driving_layout, DrivingLayout.CLASSIC)
     settings = visuals.VisualsLayout()
-    action = settings._driving_layout.action_item
-    action.set_rect(rl.Rectangle(50, 30, 4 * action.button_width, 150))
-    for expected in (DrivingLayout.FOUR_SMALL, DrivingLayout.FOUR_MEDIUM, DrivingLayout.FOUR_LARGE, DrivingLayout.CLASSIC):
-      action._handle_mouse_release(MousePos(50 + action.button_width * (expected + 0.5), 105))
+    layout = settings._driving_layout.action_item
+    size = settings._driving_icon_size.action_item
+
+    def choose(buttons, param, expected):
+      buttons.set_rect(rl.Rectangle(50, 30, 3 * buttons.button_width, 150))
+      buttons._handle_mouse_release(MousePos(50 + buttons.button_width * (expected + 0.5), 105))
       deadline = time.monotonic() + 1
-      while self.params.get("DrivingLayout", return_default=True) != expected and time.monotonic() < deadline:
+      while self.params.get(param, return_default=True) != expected and time.monotonic() < deadline:
         time.sleep(0.001)
       self.state.update_params()
       settings._update_state()
-      self.assertEqual(self.state.driving_layout, expected)
-      self.assertEqual(action.selected_button, expected)
+      self.assertEqual(buttons.selected_button, expected)
       self.assertEqual(self.state.developer_ui, 3)
       self.assertEqual(self.state.chevron_metrics, 4)
       self.assertTrue(self.state.model_confidence)
+
+    selected_size = DrivingIconSize.MEDIUM
+    for expected in (DrivingLayout.COMPACT, DrivingLayout.SPLIT, DrivingLayout.CLASSIC, DrivingLayout.COMPACT):
+      choose(layout, 'DrivingLayout', expected)
+      self.assertEqual(self.state.driving_layout, expected)
+      self.assertEqual(self.state.driving_icon_size, selected_size)
+      self.assertEqual(settings._driving_icon_size.is_visible, expected != DrivingLayout.CLASSIC)
+      if expected != DrivingLayout.CLASSIC:
+        for selected_size in (DrivingIconSize.SMALL, DrivingIconSize.MEDIUM, DrivingIconSize.LARGE):
+          choose(size, 'DrivingIconSize', selected_size)
+          self.assertEqual(self.state.driving_icon_size, selected_size)
+          self.assertEqual(self.state.driving_layout, expected)
     self.params.put('DrivingLayout', 99, block=True)
+    self.params.put('DrivingIconSize', -1, block=True)
     self.state.update_params()
     settings._update_state()
     self.assertEqual(self.state.driving_layout, DrivingLayout.CLASSIC)
-    self.assertEqual(action.selected_button, 0)
+    self.assertEqual(self.state.driving_icon_size, DrivingIconSize.MEDIUM)
+    self.assertEqual(layout.selected_button, 0)
+    self.assertEqual(size.selected_button, 1)
+    self.assertFalse(settings._driving_icon_size.is_visible)
+
+  def test_split_keeps_the_classic_driver_icon_and_compact_does_not_duplicate_it(self):
+    self.state.developer_ui = 3
+    self.road.frame = object()
+    self.road._four_status = {}
+    self.road.model_renderer = Mock(spec=road.RoadModel)
+    self.road.driver_state_renderer = Mock()
+    with patch.object(self.hud, '_draw_four_header'), patch.object(road, 'FourStatus') as factory:
+      factory.side_effect = lambda *args: Mock()
+      for layout in (DrivingLayout.SPLIT, DrivingLayout.COMPACT, DrivingLayout.SPLIT):
+        self.state.driving_layout = layout
+        for size in DrivingIconSize:
+          self.state.driving_icon_size = size
+          for sidebar in (False, True):
+            self.main._sidebar.set_visible(sidebar)
+            self.road.driver_state_renderer.reset_mock()
+            self.frame()
+            rect = self.road._content_rect
+            self.assertEqual(rect.width, 1800 if sidebar else 2100)
+            self.assertEqual(rect.height, 1020)
+            self.road._four_status[(layout, size)].render.assert_called_with(rect)
+            self.road.model_renderer.render.assert_called_with(rect)
+            if layout == DrivingLayout.SPLIT:
+              self.road.driver_state_renderer.render.assert_called_once_with(rect)
+            else:
+              self.road.driver_state_renderer.render.assert_not_called()
+      self.assertEqual(factory.call_count, 6)
+    self.state.driving_layout = DrivingLayout.CLASSIC
+    self.road.driver_state_renderer.reset_mock()
+    with patch.object(road, 'ModelRenderer') as classic_model:
+      self.frame()
+      classic_model.return_value.render.assert_called_once_with(self.road._content_rect)
+      self.road.driver_state_renderer.render.assert_called_once_with(self.road._content_rect)
 
   def test_visuals_toggle_persists_and_refreshes_actual_panel(self):
     for module in (visuals, sp_toggle, sp_list):

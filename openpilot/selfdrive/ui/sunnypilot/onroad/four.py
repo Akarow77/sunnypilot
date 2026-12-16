@@ -20,7 +20,7 @@ from openpilot.selfdrive.ui.sunnypilot.onroad.confidence import CONFIDENCE_PANEL
 from openpilot.selfdrive.ui.sunnypilot.onroad.developer_ui import DeveloperUiState
 from openpilot.selfdrive.ui.sunnypilot.onroad.driver_state import DriverStateRendererSP
 from openpilot.selfdrive.ui.sunnypilot.onroad.rocket_fuel import RocketFuel
-from openpilot.selfdrive.ui.sunnypilot.ui_state import DrivingLayout
+from openpilot.selfdrive.ui.sunnypilot.ui_state import DrivingIconSize, DrivingLayout
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.polygon import draw_polygon
@@ -39,11 +39,23 @@ class IndicatorSize:
   long_scale: float
 
 
-SIZES = {
-  DrivingLayout.FOUR_SMALL: IndicatorSize(92, 112, 366, 126, 1.20),
-  DrivingLayout.FOUR_MEDIUM: IndicatorSize(112, 132, 426, 150, 1.44),
-  DrivingLayout.FOUR_LARGE: IndicatorSize(128, 152, 486, 170, 1.64),
+COMPACT_SIZES = {
+  DrivingIconSize.SMALL: IndicatorSize(92, 112, 366, 126, 1.20),
+  DrivingIconSize.MEDIUM: IndicatorSize(112, 132, 426, 150, 1.44),
+  DrivingIconSize.LARGE: IndicatorSize(128, 152, 486, 170, 1.64),
 }
+
+SPLIT_SIZES = {
+  DrivingIconSize.SMALL: IndicatorSize(120, 0, 300, 150, 1.26),
+  DrivingIconSize.MEDIUM: IndicatorSize(140, 0, 336, 170, 1.48),
+  DrivingIconSize.LARGE: IndicatorSize(156, 0, 374, 186, 1.66),
+}
+
+
+def split_centers(road: rl.Rectangle, size: IndicatorSize) -> tuple[float, float, float]:
+  # The wheel is centered above REL DIST even if the sidebar or confidence gauge is toggled.
+  wheel_x = road.x + road.width - (CONFIDENCE_PANEL_WIDTH if ui_state.model_confidence else 0) - 132
+  return wheel_x - size.width / 2, wheel_x, road.y + 154
 
 
 def fresh(service: str, now: float) -> bool:
@@ -159,9 +171,9 @@ class CompactLongIndicator(LongIndicator):
 
 
 class FourStatus:
-  def __init__(self, layout: DrivingLayout):
-    self.size = SIZES[layout]
-    self.driver = DriverStateRendererSP(in_panel=True)
+  def __init__(self, layout: DrivingLayout, icon_size: DrivingIconSize):
+    self.size = (SPLIT_SIZES if layout == DrivingLayout.SPLIT else COMPACT_SIZES)[icon_size]
+    self.driver = DriverStateRendererSP(in_panel=True) if layout == DrivingLayout.COMPACT else None
     self.long = CompactLongIndicator(self.size.long_scale)
     self.long.set_should_draw(True)
     self.long.set_enabled(False)
@@ -182,23 +194,32 @@ class FourStatus:
     live = all(fresh(k, now) for k in ("selfdriveState", "selfdriveStateSP", "carState"))
     warning = bool(alert and (alert.status != AlertStatus.normal or alert.visual_alert == car.CarControl.HUDControl.VisualAlert.steerRequired))
     dm_warning = bool(warning and alert and alert.alert_type.split('/')[0] in ('driverDistracted2', 'driverDistracted3'))
-    top = alert is not None
-    rect = status_rect(road, self.size, top, ui_state.sm["driverMonitoringState"].isRHD)
-    if not top:
-      rl.draw_rectangle_rounded(rect, 0.75, 16, rl.Color(7, 11, 14, 166))
-      rl.draw_rectangle_rounded_lines_ex(rect, 0.75, 16, 2, rl.Color(255, 255, 255, 50))
-    cx, cy = rect.x + rect.width / 2, rect.y + rect.height / 2
-    icon = self.size.driver
-    spacing = (rect.width - icon - 30) / 2
+    if self.driver is None:
+      # Split keeps the 3X DM renderer in its original position.
+      car_x, wheel_x, cy = split_centers(road, self.size)
+      rect = rl.Rectangle(car_x - 65, cy - 75, 130, 150)
+      rl.draw_circle(int(wheel_x), int(cy), self.size.height / 2, rl.Color(0, 0, 0, 115))
+    else:
+      top = alert is not None
+      rect = status_rect(road, self.size, top, ui_state.sm["driverMonitoringState"].isRHD)
+      if not top:
+        rl.draw_rectangle_rounded(rect, 0.75, 16, rl.Color(7, 11, 14, 166))
+        rl.draw_rectangle_rounded_lines_ex(rect, 0.75, 16, 2, rl.Color(255, 255, 255, 50))
+      cx, cy = rect.x + rect.width / 2, rect.y + rect.height / 2
+      icon = self.size.driver
+      spacing = (rect.width - icon - 30) / 2
+      wheel_x = cx + spacing
+      if live:
+        self.driver.set_warning(dm_warning)
+        self.driver.render(rl.Rectangle(cx - spacing - icon / 2, cy - icon / 2, icon, icon))
+      else:
+        self.driver._reset()
+
     if live:
-      self.driver.set_warning(dm_warning)
-      self.driver.render(rl.Rectangle(cx - spacing - icon / 2, cy - icon / 2, icon, icon))
       radar = ui_state.sm["radarState"]
       self.long.set_has_lead(fresh("radarState", now) and (radar.leadOne.present or radar.leadTwo.present))
       self.long.render(rect)
-    else:
-      self.driver._reset()
-    self._draw_wheel(cx + spacing, cy, live, warning and not dm_warning)
+    self._draw_wheel(wheel_x, cy, live, warning and not dm_warning)
 
   def _draw_wheel(self, x: float, y: float, live: bool, warning: bool):
     angle = ui_state.sm['carState'].steeringAngleDeg

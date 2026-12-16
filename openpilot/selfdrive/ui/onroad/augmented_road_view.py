@@ -20,7 +20,7 @@ if gui_app.sunnypilot_ui():
   from openpilot.selfdrive.ui.sunnypilot.onroad.four import FourStatus, RoadModel
   from openpilot.selfdrive.ui.mici.onroad.cameraview import frame_color
   from openpilot.selfdrive.ui.sunnypilot.onroad.hud_renderer import HudRendererSP as HudRenderer
-  from openpilot.selfdrive.ui.sunnypilot.ui_state import OnroadTimerStatus
+  from openpilot.selfdrive.ui.sunnypilot.ui_state import DrivingIconSize, DrivingLayout, OnroadTimerStatus
 
 OpState = log.SelfdriveState.OpenpilotState
 CALIBRATED = log.ExtrinsicsCalibration.Status.calibrated
@@ -55,7 +55,7 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
     self._content_rect = rl.Rectangle()
 
     self.model_renderer = ModelRenderer()
-    self._four_status: dict[int, FourStatus] = {}
+    self._four_status: dict[tuple[DrivingLayout, DrivingIconSize], FourStatus] = {}
     self._hud_renderer = HudRenderer()
     self.alert_renderer = AlertRenderer()
     self.driver_state_renderer = DriverStateRenderer()
@@ -71,10 +71,14 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
     self._update_calibration()
 
     layout = ui_state.driving_layout
-    if layout and layout not in self._four_status:
-      self._four_status[layout] = FourStatus(layout)
-    if bool(ui_state.driving_layout) != isinstance(self.model_renderer, RoadModel):
-      self.model_renderer = RoadModel() if ui_state.driving_layout else ModelRenderer()
+    indicators = None
+    if layout != DrivingLayout.CLASSIC:
+      key = (layout, ui_state.driving_icon_size)
+      if key not in self._four_status:
+        self._four_status[key] = FourStatus(*key)
+      indicators = self._four_status[key]
+    if (indicators is not None) != isinstance(self.model_renderer, RoadModel):
+      self.model_renderer = RoadModel() if indicators is not None else ModelRenderer()
       self._matrix_cache_key = None
 
     # Create inner content area with border padding
@@ -96,14 +100,14 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
 
     try:
       super()._render(self._content_rect)
-      if not ui_state.driving_layout or self.frame is not None:
+      if indicators is None or self.frame is not None:
         self.model_renderer.render(self._content_rect)
       AugmentedRoadViewSP.update_fade_out_bottom_overlay(self, self._content_rect)
       self._hud_renderer.render(self._content_rect)
-      if layout:
-        self._four_status[layout].render(self._content_rect)
+      if indicators is not None:
+        indicators.render(self._content_rect)
       self.alert_renderer.render(self._content_rect)
-      if not ui_state.driving_layout:
+      if layout != DrivingLayout.COMPACT:
         self.driver_state_renderer.render(self._content_rect)
     finally:
       rl.end_scissor_mode()

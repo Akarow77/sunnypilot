@@ -25,13 +25,22 @@ ONROAD_BRIGHTNESS_TIMER_PAUSED = -1
 
 class DrivingLayout(IntEnum):
   CLASSIC = 0
-  FOUR_SMALL = 1
-  FOUR_MEDIUM = 2
-  FOUR_LARGE = 3
+  COMPACT = 1
+  SPLIT = 2
 
   @classmethod
   def from_param(cls, value):
-    return cls(value) if value in (1, 2, 3) else cls.CLASSIC
+    return cls(value) if value in (1, 2) else cls.CLASSIC
+
+
+class DrivingIconSize(IntEnum):
+  SMALL = 0
+  MEDIUM = 1
+  LARGE = 2
+
+  @classmethod
+  def from_param(cls, value):
+    return cls(value) if value in (0, 2) else cls.MEDIUM
 
 
 class OnroadTimerStatus(Enum):
@@ -98,6 +107,7 @@ class UIStateSP:
     self.torque_bar: bool = False
     self.model_confidence: bool = False
     self.driving_layout = DrivingLayout.CLASSIC
+    self.driving_icon_size = DrivingIconSize.MEDIUM
     self.enforce_torque_control: bool = False
     self.custom_torque_params: bool = False
     self.torque_override_enabled: bool = False
@@ -239,6 +249,7 @@ class UIStateSP:
     self.torque_bar = self.params.get_bool("TorqueBar")
     self.model_confidence = self.params.get_bool("ModelConfidence")
     self.driving_layout = DrivingLayout.from_param(self.params.get("DrivingLayout", return_default=True))
+    self.driving_icon_size = DrivingIconSize.from_param(self.params.get("DrivingIconSize", return_default=True))
     self.enforce_torque_control = self.params.get_bool("EnforceTorqueControl")
     self.custom_torque_params = self.params.get_bool("CustomTorqueParams")
     self.torque_override_enabled = self.params.get_bool("TorqueParamsOverrideEnabled")

@@ -5,7 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 from openpilot.common.params import Params
-from openpilot.selfdrive.ui.sunnypilot.ui_state import DrivingLayout
+from openpilot.selfdrive.ui.sunnypilot.ui_state import DrivingIconSize, DrivingLayout
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.multilang import tr, tr_noop
 from openpilot.system.ui.sunnypilot.widgets.list_view import toggle_item_sp, multiple_button_item_sp
@@ -30,11 +30,19 @@ class VisualsLayout(Widget):
   def _initialize_items(self):
     self._driving_layout = multiple_button_item_sp(
       title=lambda: tr("Driving Screen"),
-      description=lambda: tr("Choose the size of the comma four indicators for driver monitoring, lead car, driving personality and steering. " +
-                             "Classic restores the original 3X display."),
-      buttons=[lambda: tr("Classic"), lambda: tr("four S"), lambda: tr("four M"), lambda: tr("four L")],
+      description=lambda: tr("Split keeps the original driver icon and places following and steering indicators at the top right. " +
+                             "Compact groups all three at the bottom. Classic restores the original 3X display."),
+      buttons=[lambda: tr("Classic"), lambda: tr("Compact"), lambda: tr("Split")],
       param="DrivingLayout",
-      button_width=350,
+      button_width=440,
+      inline=False
+    )
+    self._driving_icon_size = multiple_button_item_sp(
+      title=lambda: tr("Indicator Size"),
+      description=lambda: tr("In Split, only the following and steering indicators change size."),
+      buttons=[lambda: tr("Small"), lambda: tr("Medium"), lambda: tr("Large")],
+      param="DrivingIconSize",
+      button_width=440,
       inline=False
     )
     self._toggle_defs = {
@@ -139,6 +147,7 @@ class VisualsLayout(Widget):
 
     items = [
       self._driving_layout,
+      self._driving_icon_size,
       *self._toggles.values(),
       self._chevron_info,
       self._dev_ui_info,
@@ -148,7 +157,10 @@ class VisualsLayout(Widget):
   def _update_state(self):
     super()._update_state()
 
-    self._driving_layout.action_item.set_selected_button(DrivingLayout.from_param(self._params.get("DrivingLayout", return_default=True)))
+    layout = DrivingLayout.from_param(self._params.get("DrivingLayout", return_default=True))
+    self._driving_layout.action_item.set_selected_button(layout)
+    self._driving_icon_size.set_visible(layout != DrivingLayout.CLASSIC)
+    self._driving_icon_size.action_item.set_selected_button(DrivingIconSize.from_param(self._params.get("DrivingIconSize", return_default=True)))
     for param in self._toggle_defs:
       self._toggles[param].action_item.set_state(self._params.get_bool(param))
 
