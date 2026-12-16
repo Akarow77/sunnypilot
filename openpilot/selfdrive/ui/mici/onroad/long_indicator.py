@@ -35,7 +35,12 @@ class LongIndicator(Widget):
     # sunnypilot: MADS lateral-only doesn't drive longitudinal, so the bars stay dimmed
     disengaged = self._status.weight(UIStatus.DISENGAGED) + self._status.weight(UIStatus.LAT_ONLY)
     dial_rect = rl.Rectangle(rect.x - 2, rect.y, rect.width, rect.height)
-    self._draw_centered(self._txt_speed_dial, dial_rect, 120, (0.9 - (0.9 - DIMMED_ICON_ALPHA) * disengaged) * dial_alpha)
+    # MADS steering overrides share one UI status with and without stock cruise.
+    sm = ui_state.sm
+    cruise_on = (ui_state.started and ui_state.received_since_started('carState') and sm.valid['carState']
+                 and sm.alive['carState'] and sm['carState'].cruiseState.enabled)
+    dial_opacity = 0.9 - (0.9 - DIMMED_ICON_ALPHA) * disengaged if cruise_on else DIMMED_ICON_ALPHA
+    self._draw_centered(self._txt_speed_dial, dial_rect, 120, dial_opacity * dial_alpha)
 
     live = ui_state.started and ui_state.received_since_started('selfdriveState')
     personality = ui_state.sm['selfdriveState'].personality.raw if live else ui_state.personality_param

@@ -20,8 +20,14 @@ class TestFour3X(unittest.TestCase):
     class Messages(dict):
       pass
 
-    keys = ("selfdriveState", "selfdriveStateSP", "radarState", "driverMonitoringState", "carState", "modelV2", "carOutput", "longitudinalPlan")
+    keys = ("selfdriveState", "selfdriveStateSP", "radarState", "driverMonitoringState", "carState", "modelV2", "carOutput", "longitudinalPlan", "carControl")
     self.sm = Messages({k: getattr(messaging.new_message(k), k) for k in keys})
+    self.sm["pandaStates"] = messaging.new_message("pandaStates", 1).pandaStates
+    self.sm["pandaStates"][0].safetyModel = "hyundai"
+    self.sm["pandaStates"][0].controlsAllowed = True
+    self.sm["carControl"].latActive = True
+    self.sm["carState"].cruiseState.enabled = True
+    keys = (*keys, "pandaStates")
     self.sm.frame = 22
     self.sm.valid = dict.fromkeys(keys, True)
     self.sm.alive = dict.fromkeys(keys, True)
@@ -188,6 +194,66 @@ class TestFour3X(unittest.TestCase):
     self.assertEqual(self.draw.call_args.args[-2], 0.0)
     self.icons.long.render.assert_called_once()
 
+  def test_mads_wheel_waits_for_lateral_control_even_when_cruise_is_off(self):
+    self.state.status = UIStatus.LAT_ONLY
+    self.sm["selfdriveStateSP"].mads.available = True
+    self.sm["carState"].cruiseState.enabled = False
+    panda = self.sm["pandaStates"][0]
+    panda.controlsAllowed = False
+    panda.safetyModel = "elm327"
+    self.icons.render(self.rect)
+    self.assertLess(self.draw.call_args.args[-1].a, 100)
+    panda.safetyModel = "hyundai"
+    self.icons.render(self.rect)
+    self.assertLess(self.draw.call_args.args[-1].a, 100)
+    panda.controlsAllowedLateral = True
+    self.draw.reset_mock()
+    self.icons.render(self.rect)
+    self.assertEqual(self.draw.call_args_list[0].args[-1].a, 255)
+    self.sm["carControl"].latActive = False
+    self.icons.render(self.rect)
+    self.assertLess(self.draw.call_args.args[-1].a, 100)
+    self.sm["carControl"].latActive = True
+    self.sm["carState"].steerFaultTemporary = True
+    self.icons.render(self.rect)
+    self.assertLess(self.draw.call_args.args[-1].a, 100)
+
+  def test_wheel_dims_on_missing_control_data_without_hiding_driver_icon(self):
+    for key in ("carControl", "pandaStates"):
+      self.sm.recv_time[key] = 8.5
+      self.icons.render(self.rect)
+      self.assertLess(self.draw.call_args.args[-1].a, 100)
+      self.sm.recv_time[key] = 9.95
+    self.assertEqual(self.icons.driver.render.call_count, 2)
+    self.sm["pandaStates"] = []
+    self.icons.render(self.rect)
+    self.assertLess(self.draw.call_args.args[-1].a, 100)
+
+  def test_mads_and_standard_control_use_their_own_permissions(self):
+    self.sm["pandaStates"] = messaging.new_message("pandaStates", 2).pandaStates
+    unused, car_panda = self.sm["pandaStates"]
+    unused.safetyModel = "noOutput"
+    car_panda.safetyModel = "hyundai"
+    car_panda.controlsAllowed = True
+    self.assertTrue(four.lateral_active(10.0))
+    self.sm["selfdriveStateSP"].mads.available = True
+    self.assertFalse(four.lateral_active(10.0))
+    car_panda.controlsAllowedLateral = True
+    self.assertTrue(four.lateral_active(10.0))
+    car_panda.safetyModel = "elm327"
+    self.assertFalse(four.lateral_active(10.0))
+    car_panda.safetyModel = "silent"
+    self.assertFalse(four.lateral_active(10.0))
+
+  def test_warning_stays_visible_when_steering_is_unavailable(self):
+    self.sm["carState"].steerFaultPermanent = True
+    self.alert.return_value = SimpleNamespace(size=four.AlertSize.mid, status=four.AlertStatus.userPrompt,
+                                             alert_type="steerTempUnavailable/warning")
+    self.icons.render(self.rect)
+    tint = self.draw.call_args.args[-1]
+    orange = four.PERSON_ORANGE
+    self.assertEqual((tint.r, tint.g, tint.b, tint.a), (orange.r, orange.g, orange.b, 255))
+
   def test_lead_is_only_lit_for_live_radar(self):
     self.sm["radarState"].leadOne.present = True
     self.icons.render(self.rect)
@@ -218,6 +284,17 @@ class TestFour3X(unittest.TestCase):
           display._render(self.rect)
         self.assertGreater(alpha['speed_dial.png'], 0.8)
         self.assertLess(max(a for name, a in alpha.items() if name != 'speed_dial.png'), 0.01)
+        # Steering override and brake pause share the OVERRIDE color even with stock SCC off.
+        self.state.status = UIStatus.OVERRIDE
+        self.sm["carState"].cruiseState.enabled = False
+        display._render(self.rect)
+        self.assertLessEqual(alpha['speed_dial.png'], four.DIMMED_ICON_ALPHA + 0.001)
+        self.sm["carState"].cruiseState.enabled = True
+        display._render(self.rect)
+        self.assertGreater(alpha['speed_dial.png'], 0.8)
+        self.sm.valid["carState"] = False
+        display._render(self.rect)
+        self.assertLessEqual(alpha['speed_dial.png'], four.DIMMED_ICON_ALPHA + 0.001)
 
   def test_driver_alert_moves_lower_group_up_and_full_alert_owns_the_view(self):
     self.icons.size = four.COMPACT_SIZES[DrivingIconSize.LARGE]

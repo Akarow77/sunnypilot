@@ -150,7 +150,9 @@ class TestConfidenceWidget(unittest.TestCase):
     values, centers = [], []
     self.state.status = UIStatus.DISENGAGED
     with patch.object(rl, 'draw_rectangle_rec'), patch.object(confidence, 'draw_circle_gradient') as dot:
-      for _ in range(self.settle_frames):
+      # Check ten frames beginning at the same four-second mark at every frame rate.
+      settled = self.settle_frames - 1
+      for _ in range(settled + 10):
         self.widget._update_state()
         self.widget._render(rect)
         self.assertTrue(self.widget._has_value)
@@ -159,13 +161,12 @@ class TestConfidenceWidget(unittest.TestCase):
         self.assertEqual([(c.r, c.g, c.b) for c in dot.call_args.args[-2:]], [(102, 102, 102), (26, 26, 26)])
       radius = dot.call_args.args[2]
       expected_bottom = rect.y + rect.height - math.ceil(radius * math.sqrt(2)) - 1
-      self.assertAlmostEqual(centers[-1], expected_bottom, delta=1)
-      self.assertTrue(all(abs(y - expected_bottom) <= 1 for y in centers[-10:]))
+      self.assertTrue(all(abs(y - expected_bottom) <= 1 for y in centers[settled:]))
     self.assertGreater(values[0], 0.0)  # It moves down from the previous value, without jumping.
     self.assertLess(values[0], 1.0)
     self.assertTrue(all(a > b for a, b in pairwise(values)))
     self.assertTrue(all(a <= b for a, b in pairwise(centers)))
-    self.assertAlmostEqual(values[-1], 0.0, delta=0.001)
+    self.assertAlmostEqual(values[settled], 0.0, delta=0.001)
     # Match comma four's 0.0 target and 0.5-second time constant.
     dt = self.widget._confidence_filter.dt
     alpha = dt / (0.5 + dt)

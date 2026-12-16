@@ -5,10 +5,73 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
+import base64
+import gzip
+import json
+from unittest.mock import mock_open, patch
+
+from opendbc.car.car_helpers import interfaces
+from opendbc.car.hyundai.values import CAR as HYUNDAI
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
+from openpilot.sunnypilot.sunnylink.utils import save_param_from_base64_encoded_string
 from openpilot.sunnypilot.system.params_migration import TORQUE_CONTROL_TUNE_MIGRATION_VERSION, _migrate_model_bundle_slots, \
-  _migrate_torque_control_tune
+  _migrate_car_platform_bundle, _migrate_torque_control_tune
+
+
+class TestCarPlatformBundleMigration(OpenpilotTestCase):
+  def test_niro_plus_port_preserves_manual_model(self):
+    params = Params()
+    legacy = {"platform": "KIA_NIRO_PLUS_EV", "make": "Kia", "brand": "hyundai", "model": "Niro Plus EV",
+              "year": ["2023", "2024"], "package": "Advanced Smart Cruise Control", "name": "Kia Niro Plus EV 2023-24"}
+    for selection in (legacy, {"platform": legacy["platform"]}):
+      params.put("CarPlatformBundle", selection, block=True)
+      _migrate_car_platform_bundle(params)
+      current = params.get("CarPlatformBundle")
+      assert current["platform"] == "KIA_NIRO_EV"
+      assert current["model"] == "Niro Plus EV"
+      assert current["name"].startswith("Kia Niro Plus EV ")
+      assert current["platform"] in interfaces
+      assert HYUNDAI[current["platform"]] == HYUNDAI.KIA_NIRO_EV
+      _migrate_car_platform_bundle(params)
+      assert params.get("CarPlatformBundle") == current
+
+  def test_auto_and_current_niros_are_unchanged(self):
+    params = Params()
+    _migrate_car_platform_bundle(params)
+    assert params.get("CarPlatformBundle") is None
+    for platform, model in (("KIA_NIRO_EV", "Niro EV"), ("KIA_NIRO_EV", "Niro Plus EV"), ("KIA_NIRO_EV_2ND_GEN", "Niro EV")):
+      bundle = {"platform": platform, "model": model, "brand": "hyundai"}
+      params.put("CarPlatformBundle", bundle, block=True)
+      _migrate_car_platform_bundle(params)
+      assert params.get("CarPlatformBundle") == bundle
+
+  def test_original_niro_ev_stays_an_ev(self):
+    params = Params()
+    params.put("CarPlatformBundle", {"platform": "KIA NIRO EV 2020", "model": "Niro EV"}, block=True)
+    _migrate_car_platform_bundle(params)
+    current = params.get("CarPlatformBundle")
+    assert current["platform"] == "KIA_NIRO_EV"
+    assert current["model"] == "Niro EV"
+
+  def test_restore_after_boot_normalizes_before_saving(self):
+    params = Params()
+    payload = json.dumps({"platform": "KIA_NIRO_PLUS_EV", "brand": "hyundai"}).encode()
+    for compressed in (False, True):
+      encoded = base64.b64encode(gzip.compress(payload) if compressed else payload).decode()
+      save_param_from_base64_encoded_string("CarPlatformBundle", encoded, compressed)
+      current = params.get("CarPlatformBundle")
+      assert current["platform"] == "KIA_NIRO_EV"
+      assert current["model"] == "Niro Plus EV"
+
+  def test_no_plus_catalog_entry_preserves_original_name(self):
+    params = Params()
+    legacy = {"platform": "KIA_NIRO_PLUS_EV", "name": "Kia Niro Plus EV 2023-24"}
+    params.put("CarPlatformBundle", legacy, block=True)
+    catalog = {"Kia Niro EV 2019": {"platform": "KIA_NIRO_EV", "model": "Niro EV"}}
+    with patch("openpilot.sunnypilot.system.params_migration.open", mock_open(read_data=json.dumps(catalog))):
+      _migrate_car_platform_bundle(params)
+    assert params.get("CarPlatformBundle") == {**legacy, "platform": "KIA_NIRO_EV"}
 
 
 class TestModelBundleSlotMigration(OpenpilotTestCase):

@@ -88,7 +88,8 @@ class TestCommaFourDMOnThreeX(unittest.TestCase):
     self.assertEqual((color.r, color.g, color.b), four_dm.CONE_COLOR_ORANGE)
     self.sm["driverMonitoringState"].activePolicy = log.DriverMonitoringState.MonitoringPolicy.wheeltouch
     self.draw_rotated.reset_mock()
-    for _ in range(80):
+    # The fade follows elapsed time. Allow it to settle at both 3X and desktop frame rates.
+    for _ in range(2 * four_dm.gui_app.target_fps):
       self.frame()
     self.draw_rotated.assert_not_called()
     self.assertAlmostEqual(self.renderer._driver_state_renderer._fade_filter.x, 0.35, places=6)

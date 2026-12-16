@@ -31,7 +31,8 @@ class HyundaiSettings(BrandSettings):
     bundle = ui_state.params.get("CarPlatformBundle")
     if bundle:
       platform = bundle.get("platform")
-      self.alpha_long_available = CAR[platform] not in set().union(*UNSUPPORTED_LONGITUDINAL_CAR.values())
+      candidate = CAR.__members__.get(platform) if isinstance(platform, str) else None
+      self.alpha_long_available = candidate is not None and candidate not in set().union(*UNSUPPORTED_LONGITUDINAL_CAR.values())
     elif ui_state.CP is not None:
       self.alpha_long_available = ui_state.CP.alphaLongitudinalAvailable
 
@@ -43,7 +44,9 @@ class HyundaiSettings(BrandSettings):
       tr("Your vehicle will use the Dynamic longitudinal tuning."),
       tr("Your vehicle will use the Predictive longitudinal tuning."),
     ]
-    long_tuning_desc = long_tuning_descs[tuning_param] if tuning_param < len(long_tuning_descs) else long_tuning_descs[0]
+    if not 0 <= tuning_param < len(long_tuning_descs):
+      tuning_param = 0
+    long_tuning_desc = long_tuning_descs[tuning_param]
 
     longitudinal_tuning_disabled = not ui_state.is_offroad() or not long_enabled
     if longitudinal_tuning_disabled:

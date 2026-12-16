@@ -38,34 +38,43 @@ def _resolve_brand(_params) -> str:
     return ""
 
 
-def _migrate_car_platform_bundle(_params):
-  bundle = _params.get("CarPlatformBundle")
-  if bundle is None:
-    return
-
+def normalize_car_platform_bundle(bundle: dict) -> dict:
+  """Resolve retired selections before either manager startup or a backup restore."""
   old_platform = bundle.get("platform")
-  if not old_platform:
-    return
+  if not isinstance(old_platform, str) or not old_platform:
+    return bundle
 
   from opendbc.car.fingerprints import MIGRATION  # lazy: avoids heavy import at module level
-  if old_platform not in MIGRATION:
-    return
-
-  new_platform = str(MIGRATION[old_platform])
+  niro_plus = old_platform == "KIA_NIRO_PLUS_EV"
+  if niro_plus:
+    # The old DE PBV port had a private platform. Its replacement is shared
+    # with the original Niro EV, whose catalog entries appear first.
+    new_platform, old_model = "KIA_NIRO_EV", "Niro Plus EV"
+  elif old_platform in MIGRATION:
+    new_platform, old_model = str(MIGRATION[old_platform]), bundle.get("model")
+  else:
+    return bundle
 
   with open(CAR_LIST_JSON_OUT) as f:
     car_list = json.load(f)
 
   candidates = [(k, v) for k, v in car_list.items() if v.get("platform") == new_platform]
-  if candidates:
-    old_model = bundle.get("model")
-    key, data = next(((k, v) for k, v in candidates if v.get("model") == old_model), candidates[0])
-    bundle = {**data, "name": key}
-  else:
-    bundle["platform"] = new_platform
+  fallback = candidates[0] if candidates and not niro_plus else None
+  match = next(((k, v) for k, v in candidates if v.get("model") == old_model), fallback)
+  if match:
+    key, data = match
+    return {**data, "name": key}
+  return {**bundle, "platform": new_platform}
 
-  _params.put("CarPlatformBundle", bundle, block=True)
-  cloudlog.info(f"params_migration: CarPlatformBundle migrated {old_platform!r} -> {new_platform!r}")
+
+def _migrate_car_platform_bundle(_params):
+  bundle = _params.get("CarPlatformBundle")
+  if not isinstance(bundle, dict):
+    return
+  updated = normalize_car_platform_bundle(bundle)
+  if updated != bundle:
+    _params.put("CarPlatformBundle", updated, block=True)
+    cloudlog.info(f"params_migration: CarPlatformBundle migrated {bundle.get('platform')!r} -> {updated['platform']!r}")
 
 
 def _migrate_tesla_mads_screen_button(_params):

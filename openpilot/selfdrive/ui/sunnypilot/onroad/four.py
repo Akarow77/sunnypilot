@@ -64,6 +64,21 @@ def fresh(service: str, now: float) -> bool:
           and 0 <= now - sm.recv_time[service] <= MAX_AGE)
 
 
+def lateral_active(now: float) -> bool:
+  """MADS can be enabled before the car is ready or while steering is paused."""
+  sm = ui_state.sm
+  if not fresh("carControl", now) or not fresh("pandaStates", now) or not sm["carControl"].latActive:
+    return False
+  if sm["carState"].steerFaultTemporary or sm["carState"].steerFaultPermanent:
+    return False
+
+  safety = car.CarParams.SafetyModel
+  pandas = [ps for ps in sm["pandaStates"] if ps.safetyModel not in (safety.silent, safety.noOutput)]
+  mads = sm["selfdriveStateSP"].mads.available
+  return bool(pandas) and all(ps.safetyModel != safety.elm327 and (ps.controlsAllowedLateral if mads else ps.controlsAllowed)
+                              for ps in pandas)
+
+
 def status_rect(road: rl.Rectangle, size: IndicatorSize, top: bool, rhd: bool) -> rl.Rectangle:
   width = size.width
   right = road.x + road.width - (CONFIDENCE_PANEL_WIDTH if ui_state.model_confidence else 0)
@@ -219,12 +234,12 @@ class FourStatus:
       radar = ui_state.sm["radarState"]
       self.long.set_has_lead(fresh("radarState", now) and (radar.leadOne.present or radar.leadTwo.present))
       self.long.render(rect)
-    self._draw_wheel(wheel_x, cy, live, warning and not dm_warning)
+    self._draw_wheel(wheel_x, cy, live, warning and not dm_warning, now)
 
-  def _draw_wheel(self, x: float, y: float, live: bool, warning: bool):
+  def _draw_wheel(self, x: float, y: float, live: bool, warning: bool, now: float):
     angle = ui_state.sm['carState'].steeringAngleDeg
     rotation = -angle if live and math.isfinite(angle) else 0.0
-    active = live and ui_state.status not in (UIStatus.DISENGAGED, UIStatus.LONG_ONLY)
+    active = live and ui_state.status not in (UIStatus.DISENGAGED, UIStatus.LONG_ONLY) and lateral_active(now)
     status_color = self._status.color(WHEEL_COLORS)
     color = status_color if active else rl.WHITE
     if warning:
