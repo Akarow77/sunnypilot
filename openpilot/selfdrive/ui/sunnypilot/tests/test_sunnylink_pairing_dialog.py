@@ -6,6 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 
 from unittest import mock
+import raylib_nb as rl
 
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.system.ui.sunnypilot.widgets import sunnylink_pairing_dialog
@@ -17,6 +18,9 @@ class TestSunnylinkPairingDialog(OpenpilotTestCase):
     dialog = object.__new__(SunnylinkPairingDialog)
     dialog.qr_texture = None
     dialog._sponsor_pairing = False
-    with mock.patch.object(sunnylink_pairing_dialog, "make_texture") as make_texture:
+    # A zero-ID texture is safe for the real dialog destructor in headless tests.
+    texture = rl.Texture()
+    with mock.patch.object(sunnylink_pairing_dialog, "make_texture", return_value=texture) as make_texture:
       dialog._generate_qr_code()
+    assert dialog.qr_texture is texture
     make_texture.assert_called_once_with("https://github.com/sponsors/sunnyhaibin")
