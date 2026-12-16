@@ -28,8 +28,8 @@ from openpilot.system.ui.lib.text_measure import measure_text_cached
 
 SLA_ACTIVE_COLOR = rl.Color(0x91, 0x9b, 0x95, 0xff)
 
-# Compact and Split keep the camera visible behind the original 3X text.
-HEADER_FADE_BANDS = ((0, 175, 56, 45), (175, 268, 45, 37), (268, 382, 37, 12), (382, 455, 12, 0))
+# Compact and Split peak at 30% and match Classic's opacity at the speed readout.
+HEADER_FADE_BANDS = ((0, 175, 76, 54), (175, 268, 54, 37), (268, 382, 37, 12), (382, 455, 12, 0))
 DEVELOPER_FADE_COLOR = rl.Color(0, 0, 0, 44)
 
 

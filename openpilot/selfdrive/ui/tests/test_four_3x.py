@@ -138,7 +138,7 @@ class TestFour3X(unittest.TestCase):
       view.update_fade_out_bottom_overlay(self.rect)
       rl.draw_rectangle_gradient_v.assert_not_called()
 
-  def test_light_header_only_shades_the_right_edge_for_visible_telemetry(self):
+  def test_header_fade_is_independent_of_right_telemetry(self):
     hud = object.__new__(hud_renderer.HudRendererSP)
     hud._rect = self.rect
     hud.is_cruise_available = False
@@ -150,7 +150,8 @@ class TestFour3X(unittest.TestCase):
         rl.draw_rectangle_gradient_v.reset_mock()
         rl.draw_rectangle_gradient_h.reset_mock()
         hud._draw_four_header(self.rect)
-        self.assertEqual([c.args[-2].a for c in rl.draw_rectangle_gradient_v.call_args_list], [56, 45, 37, 12])
+        bands = [(c.args[-2].a, c.args[-1].a) for c in rl.draw_rectangle_gradient_v.call_args_list]
+        self.assertEqual(bands, [(76, 54), (54, 37), (37, 12), (12, 0)])
         if mode in (DeveloperUiState.RIGHT, DeveloperUiState.BOTH):
           self.assertEqual(rl.draw_rectangle_gradient_h.call_args.args[-1].a, 44)
         else:
