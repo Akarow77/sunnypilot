@@ -5,6 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 from openpilot.common.params import Params
+from openpilot.selfdrive.ui.sunnypilot.ui_state import DrivingLayout
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.multilang import tr, tr_noop
 from openpilot.system.ui.sunnypilot.widgets.list_view import toggle_item_sp, multiple_button_item_sp
@@ -27,6 +28,14 @@ class VisualsLayout(Widget):
     self._scroller = Scroller(items, line_separator=True, spacing=0)
 
   def _initialize_items(self):
+    self._driving_layout = multiple_button_item_sp(
+      title=lambda: tr("Driving Screen"),
+      description=lambda: tr("Keep the 3X driving information and group the driver, lead car, driving personality and steering indicators."),
+      buttons=[lambda: tr("Classic"), lambda: tr("four Top"), lambda: tr("four Bottom")],
+      param="DrivingLayout",
+      button_width=420,
+      inline=False
+    )
     self._toggle_defs = {
       "BlindSpot": (
         lambda: tr("Show Blind Spot Warnings"),
@@ -127,7 +136,9 @@ class VisualsLayout(Widget):
       inline=False
     )
 
-    items = list(self._toggles.values()) + [
+    items = [
+      self._driving_layout,
+      *self._toggles.values(),
       self._chevron_info,
       self._dev_ui_info,
     ]
@@ -136,6 +147,7 @@ class VisualsLayout(Widget):
   def _update_state(self):
     super()._update_state()
 
+    self._driving_layout.action_item.set_selected_button(DrivingLayout.from_param(self._params.get("DrivingLayout", return_default=True)))
     for param in self._toggle_defs:
       self._toggles[param].action_item.set_state(self._params.get_bool(param))
 

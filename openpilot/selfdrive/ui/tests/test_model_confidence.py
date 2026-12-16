@@ -60,7 +60,7 @@ class TestConfidenceWidget(unittest.TestCase):
     self.sm.alive = dict.fromkeys(services, True)
     self.sm.recv_frame = dict.fromkeys(services, 20)
     self.sm.recv_time = dict.fromkeys(services, 10.0)
-    self.state = SimpleNamespace(sm=self.sm, started=True, _started_frame=10, status=UIStatus.LAT_ONLY, model_confidence=True)
+    self.state = SimpleNamespace(sm=self.sm, started=True, _started_frame=10, status=UIStatus.LAT_ONLY, model_confidence=True, driving_layout=0)
     self.state.started_time = 0.0
     self.state.received_since_started = lambda service: self.state.sm.recv_frame[service] > self.state._started_frame
     self.addCleanup(patch.stopall)

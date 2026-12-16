@@ -13,7 +13,7 @@ from openpilot.selfdrive.ui.layouts import main
 from openpilot.selfdrive.ui.onroad import augmented_road_view as road
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings import visuals
 from openpilot.selfdrive.ui.sunnypilot.onroad import confidence, hud_renderer as hud
-from openpilot.selfdrive.ui.sunnypilot.ui_state import UIStateSP
+from openpilot.selfdrive.ui.sunnypilot.ui_state import DrivingLayout, UIStateSP
 from openpilot.selfdrive.ui.ui_state import UIStatus
 from openpilot.system.ui.lib.application import MouseEvent, MousePos, gui_app
 from openpilot.system.ui.sunnypilot.widgets import list_view as sp_list, toggle as sp_toggle
@@ -187,6 +187,35 @@ class TestConfidenceInteraction(unittest.TestCase):
     self.assertEqual(speed_rect.x + speed_rect.width / 2, (2160 + main.SIDEBAR_WIDTH) / 2)
     self.assertEqual(self.gauge.rect.x + self.gauge.rect.width, 2160 - UI_BORDER_SIZE)
     self.gauge_click.assert_not_called()
+
+  def test_three_x_layout_buttons_round_trip_without_changing_other_information(self):
+    for module in (visuals, sp_toggle, sp_list):
+      patch.object(module, 'Params', return_value=self.params).start()
+    self.params.put('DevUIInfo', 3, block=True)
+    self.params.put('ChevronInfo', 4, block=True)
+    self.params.put_bool('ModelConfidence', True, block=True)
+    self.state.has_longitudinal_control = True
+    self.assertEqual(self.state.driving_layout, DrivingLayout.CLASSIC)
+    settings = visuals.VisualsLayout()
+    action = settings._driving_layout.action_item
+    action.set_rect(rl.Rectangle(50, 30, 3 * action.button_width, 150))
+    for expected in (DrivingLayout.FOUR_TOP, DrivingLayout.FOUR_BOTTOM, DrivingLayout.CLASSIC):
+      action._handle_mouse_release(MousePos(50 + action.button_width * (expected + 0.5), 105))
+      deadline = time.monotonic() + 1
+      while self.params.get("DrivingLayout", return_default=True) != expected and time.monotonic() < deadline:
+        time.sleep(0.001)
+      self.state.update_params()
+      settings._update_state()
+      self.assertEqual(self.state.driving_layout, expected)
+      self.assertEqual(action.selected_button, expected)
+      self.assertEqual(self.state.developer_ui, 3)
+      self.assertEqual(self.state.chevron_metrics, 4)
+      self.assertTrue(self.state.model_confidence)
+    self.params.put('DrivingLayout', 99, block=True)
+    self.state.update_params()
+    settings._update_state()
+    self.assertEqual(self.state.driving_layout, DrivingLayout.CLASSIC)
+    self.assertEqual(action.selected_button, 0)
 
   def test_visuals_toggle_persists_and_refreshes_actual_panel(self):
     for module in (visuals, sp_toggle, sp_list):

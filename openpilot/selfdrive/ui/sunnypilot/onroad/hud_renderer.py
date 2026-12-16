@@ -4,6 +4,9 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import math
+import time
+
 import raylib_nb as rl
 
 from openpilot.common.constants import CV
@@ -131,12 +134,34 @@ class HudRendererSP(HudRenderer):
     # Keep speed centered in the original viewport, including the side panel.
     self.speed_renderer.render(self.rect)
 
+  def _draw_four_header(self, rect: rl.Rectangle):
+    sm = ui_state.sm
+    now = time.monotonic()
+    if not (ui_state.received_since_started("carState") and sm.alive["carState"] and sm.valid["carState"]
+            and 0 <= now - sm.recv_time["carState"] <= 0.5):
+      return
+    # The entire width of the camera remains available, even with the developer column.
+    x, y, w = int(self.rect.x), int(self.rect.y), int(self.rect.width)
+    if ui_state.developer_ui in (DeveloperUiState.RIGHT, DeveloperUiState.BOTH):
+      # Fade behind the numbers without adding a solid panel or reducing the viewport.
+      fade_width = 440 + (CONFIDENCE_PANEL_WIDTH if ui_state.model_confidence else 0)
+      rl.draw_rectangle_gradient_h(x + w - fade_width, y, fade_width, int(self.rect.height), rl.BLANK, rl.Color(0, 0, 0, 185))
+    for top, bottom, a0, a1 in ((0, 175, 185, 149), (175, 268, 149, 122), (268, 382, 122, 38), (382, 455, 38, 0)):
+      rl.draw_rectangle_gradient_v(x, y + top, w, bottom - top, rl.Color(0, 0, 0, a0), rl.Color(0, 0, 0, a1))
+    if self.is_cruise_available and math.isfinite(self.set_speed) and math.isfinite(self.speed_cluster):
+      self._draw_set_speed(rect)
+    if math.isfinite(self.speed_renderer.speed):
+      self._draw_current_speed(rect)
+
   def _render(self, rect: rl.Rectangle) -> None:
     confidence_rect = rl.Rectangle(rect.x + rect.width - CONFIDENCE_PANEL_WIDTH, rect.y,
                                    CONFIDENCE_PANEL_WIDTH, rect.height)
     if ui_state.model_confidence:
       rect = rl.Rectangle(rect.x, rect.y, rect.width - CONFIDENCE_PANEL_WIDTH, rect.height)
-    super()._render(rect)
+    if ui_state.driving_layout:
+      self._draw_four_header(rect)
+    else:
+      super()._render(rect)
 
     if ui_state.torque_bar:
       torque_rect = self.rect

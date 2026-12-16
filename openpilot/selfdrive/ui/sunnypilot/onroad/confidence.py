@@ -103,8 +103,8 @@ class ModelConfidenceRenderer(Widget):
     if not ui_state.model_confidence or not ui_state.started or rect.width <= 0 or rect.height <= 0:
       return
 
-    # Match the existing bottom developer bar's translucent black tint.
-    rl.draw_rectangle_rec(rect, rl.Color(0, 0, 0, 100))
+    if not ui_state.driving_layout:
+      rl.draw_rectangle_rec(rect, rl.Color(0, 0, 0, 100))
     radius = min(40, math.floor(min(rect.width, rect.height) / (2 * math.sqrt(2))) - 1)
     if radius < 1:
       return
@@ -114,4 +114,6 @@ class ModelConfidenceRenderer(Widget):
     x = int(rect.x + rect.width / 2)
     y = int(rect.y + padding + (1 - value) * (rect.height - 2 * padding))
     top, bottom = confidence_colors(value, ui_state.status if self._has_value else UIStatus.DISENGAGED)
+    if ui_state.driving_layout:
+      rl.draw_circle(x, y + 2, radius + 3, rl.Color(0, 0, 0, 110))
     draw_circle_gradient(x, y, radius, top, bottom)

@@ -5,7 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 from collections.abc import Callable
-from enum import Enum
+from enum import Enum, IntEnum
 
 from openpilot.cereal import messaging, log, custom
 from opendbc.car.structs import car
@@ -21,6 +21,16 @@ OpenpilotState = log.SelfdriveState.OpenpilotState
 MADSState = custom.ModularAssistiveDrivingSystem.ModularAssistiveDrivingSystemState
 
 ONROAD_BRIGHTNESS_TIMER_PAUSED = -1
+
+
+class DrivingLayout(IntEnum):
+  CLASSIC = 0
+  FOUR_TOP = 1
+  FOUR_BOTTOM = 2
+
+  @classmethod
+  def from_param(cls, value):
+    return cls(value) if value in (1, 2) else cls.CLASSIC
 
 
 class OnroadTimerStatus(Enum):
@@ -86,6 +96,7 @@ class UIStateSP:
     self.sunnylink_enabled: bool = False
     self.torque_bar: bool = False
     self.model_confidence: bool = False
+    self.driving_layout = DrivingLayout.CLASSIC
     self.enforce_torque_control: bool = False
     self.custom_torque_params: bool = False
     self.torque_override_enabled: bool = False
@@ -226,6 +237,7 @@ class UIStateSP:
     self.sunnylink_enabled = self.params.get_bool("SunnylinkEnabled")
     self.torque_bar = self.params.get_bool("TorqueBar")
     self.model_confidence = self.params.get_bool("ModelConfidence")
+    self.driving_layout = DrivingLayout.from_param(self.params.get("DrivingLayout", return_default=True))
     self.enforce_torque_control = self.params.get_bool("EnforceTorqueControl")
     self.custom_torque_params = self.params.get_bool("CustomTorqueParams")
     self.torque_override_enabled = self.params.get_bool("TorqueParamsOverrideEnabled")

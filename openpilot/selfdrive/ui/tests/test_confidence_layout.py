@@ -42,7 +42,7 @@ class TestConfidenceRoadLayout(unittest.TestCase):
     self.sm['modelV2'].meta.disengagePredictions.brakeDisengageProbs = [0.9]
     self.sm['modelV2'].meta.disengagePredictions.steerOverrideProbs = [0.9]
     self.state = SimpleNamespace(sm=self.sm, started=True, _started_frame=10, started_time=0.0,
-                                 status=UIStatus.LAT_ONLY, model_confidence=True, torque_bar=False,
+                                 status=UIStatus.LAT_ONLY, model_confidence=True, torque_bar=False, driving_layout=0,
                                  developer_ui=DeveloperUiState.BOTH,
                                  onroad_brightness_handle_alerts=Mock())
     self.addCleanup(patch.stopall)

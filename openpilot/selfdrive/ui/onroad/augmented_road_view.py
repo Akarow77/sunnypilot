@@ -17,6 +17,8 @@ if gui_app.sunnypilot_ui():
   from openpilot.selfdrive.ui.sunnypilot.onroad.alert_renderer import AlertRendererSP as AlertRenderer
   from openpilot.selfdrive.ui.sunnypilot.onroad.augmented_road_view import BORDER_COLORS_SP, AugmentedRoadViewSP
   from openpilot.selfdrive.ui.sunnypilot.onroad.driver_state import DriverStateRendererSP as DriverStateRenderer
+  from openpilot.selfdrive.ui.sunnypilot.onroad.four import FourStatus, RoadModel
+  from openpilot.selfdrive.ui.mici.onroad.cameraview import frame_color
   from openpilot.selfdrive.ui.sunnypilot.onroad.hud_renderer import HudRendererSP as HudRenderer
   from openpilot.selfdrive.ui.sunnypilot.ui_state import OnroadTimerStatus
 
@@ -48,11 +50,12 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
     self.view_from_calib = view_frame_from_device_frame.copy()
     self.view_from_wide_calib = view_frame_from_device_frame.copy()
 
-    self._matrix_cache_key = (0, 0.0, 0.0, stream_type)
+    self._matrix_cache_key = None
     self._cached_matrix: np.ndarray | None = None
     self._content_rect = rl.Rectangle()
 
     self.model_renderer = ModelRenderer()
+    self._four_status: FourStatus | None = None
     self._hud_renderer = HudRenderer()
     self.alert_renderer = AlertRenderer()
     self.driver_state_renderer = DriverStateRenderer()
@@ -66,6 +69,12 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
 
     # Update calibration before rendering
     self._update_calibration()
+
+    if ui_state.driving_layout and self._four_status is None:
+      self._four_status = FourStatus()
+    if bool(ui_state.driving_layout) != isinstance(self.model_renderer, RoadModel):
+      self.model_renderer = RoadModel() if ui_state.driving_layout else ModelRenderer()
+      self._matrix_cache_key = None
 
     # Create inner content area with border padding
     self._content_rect = rl.Rectangle(
@@ -84,24 +93,28 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
       int(self._content_rect.height)
     )
 
-    # Render the base camera view
-    super()._render(self._content_rect)
-
-    # Draw all UI overlays
-    self.model_renderer.render(self._content_rect)
-    AugmentedRoadViewSP.update_fade_out_bottom_overlay(self, self._content_rect)
-    self._hud_renderer.render(self._content_rect)
-    self.alert_renderer.render(self._content_rect)
-    self.driver_state_renderer.render(self._content_rect)
-
-    # Custom UI extension point - add custom overlays here
-    # Use self._content_rect for positioning within camera bounds
-
-    # End clipping region
-    rl.end_scissor_mode()
+    try:
+      super()._render(self._content_rect)
+      if not ui_state.driving_layout or self.frame is not None:
+        self.model_renderer.render(self._content_rect)
+      AugmentedRoadViewSP.update_fade_out_bottom_overlay(self, self._content_rect)
+      self._hud_renderer.render(self._content_rect)
+      if ui_state.driving_layout and self._four_status is not None:
+        self._four_status.render(self._content_rect)
+      self.alert_renderer.render(self._content_rect)
+      if not ui_state.driving_layout:
+        self.driver_state_renderer.render(self._content_rect)
+    finally:
+      rl.end_scissor_mode()
 
     # Draw colored border based on driving state
     self._draw_border(rect)
+
+  def _frame_color(self) -> tuple[np.ndarray, float]:
+    if ui_state.driving_layout:
+      curve, saturation = frame_color(ui_state.status != UIStatus.DISENGAGED, False)
+      return curve, max(0.65, saturation)  # retain more of the 3X camera color
+    return super()._frame_color()
 
   def _handle_mouse_press(self, _):
     if self._click_callback is not None:
@@ -162,6 +175,8 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
     # Check if we can use cached matrix
     cache_key = (
       ui_state.sm.recv_frame['extrinsicsCalibration'],
+      self._content_rect.x,
+      self._content_rect.y,
       self._content_rect.width,
       self._content_rect.height,
       self.stream_type

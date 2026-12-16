@@ -24,12 +24,17 @@ DM_SERVICES = ("driverMonitoringState", "driverStateV2", "selfdriveState")
 
 class DriverStateRendererSP(Widget):
   """Place the unchanged comma four DM renderer in the comma 3X HUD."""
-  def __init__(self):
+  def __init__(self, *, in_panel: bool = False):
     super().__init__()
-    self._driver_state_renderer = DriverStateRenderer()
+    self._in_panel = in_panel
+    self._driver_state_renderer = DriverStateRenderer(background=not in_panel)
+    self._driver_state_renderer.set_show_under_alerts(in_panel)
     self._data_valid = False
     self._started_time = None
     self.set_enabled(False)
+
+  def set_warning(self, warning: bool):
+    self._driver_state_renderer.set_warning(warning)
 
   def _reset(self):
     renderer = self._driver_state_renderer
@@ -64,7 +69,9 @@ class DriverStateRendererSP(Widget):
       return
 
     renderer = self._driver_state_renderer
-    renderer.set_should_draw(ui_state.status != UIStatus.DISENGAGED or ui_state.always_on_dm)
+    monitoring = ui_state.status != UIStatus.DISENGAGED or ui_state.always_on_dm
+    renderer.set_should_draw(self._in_panel or monitoring)
+    renderer.set_dimmed(float(self._in_panel and not monitoring))
     # Reuse four's pose calibration, RHD sign, rotation smoothing and awareness
     # transitions; this adapter only handles the 3X layout and input validity.
     renderer._update_state()
@@ -74,6 +81,11 @@ class DriverStateRendererSP(Widget):
       return
 
     renderer = self._driver_state_renderer
+    if self._in_panel:
+      size = min(rect.width, rect.height, DM_ICON_SIZE)
+      self._draw_icon(rect.x + (rect.width - size) / 2, rect.y + (rect.height - size) / 2, size)
+      return
+
     # Stock 3X hides DM for every alert size, including lane-change notices.
     # DM is drawn after alerts here, so suppress the fade immediately as well.
     if ui_state.sm["selfdriveState"].alertSize != AlertSize.none:
@@ -90,6 +102,10 @@ class DriverStateRendererSP(Widget):
     left_margin = max(UI_BORDER_SIZE, RocketFuel.BAR_WIDTH + 16) if ui_state.rocket_fuel else UI_BORDER_SIZE
     x = rect.x + (width - UI_BORDER_SIZE - size if renderer.is_rhd else left_margin)
     y = rect.y + height - UI_BORDER_SIZE - size
+    self._draw_icon(x, y, size)
+
+  def _draw_icon(self, x: float, y: float, size: float):
+    renderer = self._driver_state_renderer
     resized = renderer.rect.width != size or renderer.rect.height != size
     renderer.set_rect(rl.Rectangle(x, y, size, size))
     if resized:

@@ -66,6 +66,8 @@ class AlertRendererSP(AlertRenderer):
     rl.draw_text_ex(font, text, rl.Vector2(x, y), font_size, 0, color)
 
   def _get_alert_rect(self, rect: rl.Rectangle, size: int) -> rl.Rectangle:
+    if size == AlertSize.full and ui_state.driving_layout:
+      return rect
     if ui_state.model_confidence:
       # Keep alerts inside the road area, separate from the confidence panel.
       rect = rl.Rectangle(rect.x, rect.y, max(0.0, rect.width - CONFIDENCE_PANEL_WIDTH), rect.height)
