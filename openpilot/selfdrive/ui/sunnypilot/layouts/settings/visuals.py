@@ -30,10 +30,11 @@ class VisualsLayout(Widget):
   def _initialize_items(self):
     self._driving_layout = multiple_button_item_sp(
       title=lambda: tr("Driving Screen"),
-      description=lambda: tr("Keep the 3X driving information and group the driver, lead car, driving personality and steering indicators."),
-      buttons=[lambda: tr("Classic"), lambda: tr("four Top"), lambda: tr("four Bottom")],
+      description=lambda: tr("Choose the size of the comma four indicators for driver monitoring, lead car, driving personality and steering. " +
+                             "Classic restores the original 3X display."),
+      buttons=[lambda: tr("Classic"), lambda: tr("four S"), lambda: tr("four M"), lambda: tr("four L")],
       param="DrivingLayout",
-      button_width=420,
+      button_width=350,
       inline=False
     )
     self._toggle_defs = {

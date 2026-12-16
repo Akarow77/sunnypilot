@@ -25,12 +25,13 @@ ONROAD_BRIGHTNESS_TIMER_PAUSED = -1
 
 class DrivingLayout(IntEnum):
   CLASSIC = 0
-  FOUR_TOP = 1
-  FOUR_BOTTOM = 2
+  FOUR_SMALL = 1
+  FOUR_MEDIUM = 2
+  FOUR_LARGE = 3
 
   @classmethod
   def from_param(cls, value):
-    return cls(value) if value in (1, 2) else cls.CLASSIC
+    return cls(value) if value in (1, 2, 3) else cls.CLASSIC
 
 
 class OnroadTimerStatus(Enum):

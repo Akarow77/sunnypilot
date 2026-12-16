@@ -1,4 +1,4 @@
-"""3X uses the full road projection and keeps all the driving data in either four layout."""
+"""3X uses the full road projection and keeps all the driving data in all three four sizes."""
 import itertools
 import unittest
 from types import SimpleNamespace
@@ -28,7 +28,7 @@ class TestFour3X(unittest.TestCase):
     self.sm.recv_frame = dict.fromkeys(keys, self.sm.frame)
     self.sm["carState"].steeringAngleDeg = -18
     self.state = SimpleNamespace(sm=self.sm, status=UIStatus.ENGAGED, started=True, started_time=8.0, model_confidence=True,
-                                 developer_ui=DeveloperUiState.BOTH, rocket_fuel=True, torque_bar=True, driving_layout=DrivingLayout.FOUR_TOP,
+                                 developer_ui=DeveloperUiState.BOTH, rocket_fuel=True, torque_bar=True, driving_layout=DrivingLayout.FOUR_MEDIUM,
                                  received_since_started=lambda k: self.sm.recv_frame[k] > 5)
     self.addCleanup(patch.stopall)
     for module in (road, four, hud_renderer, alert_renderer):
@@ -37,6 +37,7 @@ class TestFour3X(unittest.TestCase):
     self.alert = patch.object(four, 'get_alert', return_value=None).start()
     self.rect = rl.Rectangle(30, 30, 2100, 1020)
     self.icons = object.__new__(four.FourStatus)
+    self.icons.size = four.SIZES[DrivingLayout.FOUR_MEDIUM]
     self.icons._started_time = self.state.started_time
     self.icons.driver, self.icons.long = Mock(), Mock()
     self.icons.wheel, self.icons.highlight = object(), object()
@@ -47,11 +48,14 @@ class TestFour3X(unittest.TestCase):
       patch.object(rl, f).start()
 
   def test_no_collision_with_speed_blinkers_confidence_or_both_developer_areas(self):
-    for sidebar, mode, confidence, top, rhd, torque in itertools.product((0, 300), DeveloperUiState, *([(True, False)] * 4)):
-      with self.subTest(sidebar=sidebar, mode=mode, confidence=confidence, top=top, rhd=rhd, torque=torque):
+    flags = (True, False)
+    for sidebar, mode, sz, confidence, top, rhd, torque in itertools.product((0, 300), DeveloperUiState, four.SIZES.values(), flags, flags, flags, flags):
+      with self.subTest(sidebar=sidebar, mode=mode, sz=sz, confidence=confidence, top=top, rhd=rhd, torque=torque):
         rect = rl.Rectangle(30 + sidebar, 30, 2100 - sidebar, 1020)
         self.state.developer_ui, self.state.model_confidence, self.state.torque_bar = mode, confidence, torque
-        group = four.status_rect(rect, top, rhd)
+        group = four.status_rect(rect, sz, top, rhd)
+        spacing = (group.width - sz.driver - 30) / 2
+        self.assertGreater(spacing, sz.wheel / 2 + 24 * sz.long_scale + 6)
         right = rect.x + rect.width - (120 if confidence else 0)
         bottom = rect.y + rect.height - (61 if mode in (DeveloperUiState.BOTTOM, DeveloperUiState.BOTH) else 0)
         self.assertGreaterEqual(group.x, rect.x + 28)
@@ -61,12 +65,12 @@ class TestFour3X(unittest.TestCase):
           self.assertFalse(rl.check_collision_recs(group, rl.Rectangle(right - 230, rect.y + 260, 230, 650)))
         if top:
           self.assertGreaterEqual(group.y, rect.y + 56)
-          self.assertLess(group.y + group.height, rect.y + 190)
+          self.assertLess(group.y + group.height, rect.y + 260)
           self.assertGreater(group.x, rect.x + rect.width / 2 + 230)
         elif torque:
           self.assertLess(group.x + group.width, rect.x + rect.width / 2 - 438)
 
-  def test_speed_max_and_all_hud_overlays_survive_either_layout(self):
+  def test_speed_max_and_all_hud_overlays_survive_all_sizes(self):
     h = object.__new__(hud_renderer.HudRendererSP)
     h._rect = self.rect
     h.is_cruise_available = True
@@ -78,20 +82,20 @@ class TestFour3X(unittest.TestCase):
       setattr(h, name, Mock())
     h.speed_renderer.speed = 101.0
     with patch.object(hud_renderer, "get_bottom_dev_ui_offset", return_value=60):
-      for style in (DrivingLayout.FOUR_TOP, DrivingLayout.FOUR_BOTTOM):
+      for style in four.SIZES:
         self.state.driving_layout = style
         h._render(self.rect)
         self.assertEqual(h.speed_renderer.render.call_args.args[0].width, 2100)
         self.assertEqual(h._torque_bar.render.call_args.args[0].height, 960)
         self.assertEqual(h.developer_ui.render.call_args.args[0].width, 1980)
         self.assertEqual(h._model_confidence.render.call_args.args[0].x, 2010)
-    self.assertEqual(h._draw_set_speed.call_count, 2)
+    self.assertEqual(h._draw_set_speed.call_count, len(four.SIZES))
     for name in names:
-      self.assertEqual(getattr(h, name).render.call_count, 2)
+      self.assertEqual(getattr(h, name).render.call_count, len(four.SIZES))
     self.sm.alive["carState"] = False
     h._draw_four_header(self.rect)
-    self.assertEqual(h.speed_renderer.render.call_count, 2)
-    self.assertEqual(h._draw_set_speed.call_count, 2)
+    self.assertEqual(h.speed_renderer.render.call_count, len(four.SIZES))
+    self.assertEqual(h._draw_set_speed.call_count, len(four.SIZES))
 
   def test_status_keeps_mads_distinctions_and_rotates_with_steering(self):
     for status, expected, bright in [(UIStatus.ENGAGED, (0, 255, 64), True), (UIStatus.LAT_ONLY, (0, 200, 200), True),
@@ -133,7 +137,7 @@ class TestFour3X(unittest.TestCase):
     self.icons.long.set_has_lead.assert_called_with(False)
 
   def test_driver_alert_moves_lower_group_up_and_full_alert_owns_the_view(self):
-    self.state.driving_layout = DrivingLayout.FOUR_BOTTOM
+    self.state.driving_layout = DrivingLayout.FOUR_LARGE
     self.icons.render(self.rect)
     self.assertGreater(self.icons.long.render.call_args.args[0].y, 700)
     self.alert.return_value = SimpleNamespace(size=four.AlertSize.mid, status=four.AlertStatus.userPrompt,

@@ -1,6 +1,7 @@
 """Compact comma four indicators over the full 3X road view."""
 import math
 import time
+from dataclasses import dataclass
 
 import numpy as np
 import raylib_nb as rl
@@ -24,12 +25,25 @@ from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.polygon import draw_polygon
 
-WHEEL_SIZE = 92
 WHEEL_COLORS = {UIStatus.ENGAGED: rl.Color(*CONE_COLOR_GREEN, 255), UIStatus.OVERRIDE: rl.WHITE, UIStatus.DISENGAGED: rl.WHITE,
                 UIStatus.LAT_ONLY: BORDER_COLORS_SP[UIStatus.LAT_ONLY], UIStatus.LONG_ONLY: rl.WHITE}
 MAX_AGE = 0.5
-GROUP_WIDTH, GROUP_HEIGHT = 366, 126
-CELL = 112
+
+
+@dataclass(frozen=True)
+class IndicatorSize:
+  wheel: int
+  driver: int
+  width: int
+  height: int
+  long_scale: float
+
+
+SIZES = {
+  DrivingLayout.FOUR_SMALL: IndicatorSize(92, 112, 366, 126, 1.20),
+  DrivingLayout.FOUR_MEDIUM: IndicatorSize(112, 132, 426, 150, 1.44),
+  DrivingLayout.FOUR_LARGE: IndicatorSize(128, 152, 486, 170, 1.64),
+}
 
 
 def fresh(service: str, now: float) -> bool:
@@ -38,20 +52,24 @@ def fresh(service: str, now: float) -> bool:
           and 0 <= now - sm.recv_time[service] <= MAX_AGE)
 
 
-def status_rect(road: rl.Rectangle, top: bool, rhd: bool) -> rl.Rectangle:
+def status_rect(road: rl.Rectangle, size: IndicatorSize, top: bool, rhd: bool) -> rl.Rectangle:
+  width = size.width
   right = road.x + road.width - (CONFIDENCE_PANEL_WIDTH if ui_state.model_confidence else 0)
   if top:
     # Above the right-side debug column (y+260), below the road name (y+56).
-    x, y = right - GROUP_WIDTH - 32, road.y + 60
+    x, y = right - width - 32, road.y + 60
   else:
     bottom_bar = ui_state.developer_ui in (DeveloperUiState.BOTTOM, DeveloperUiState.BOTH)
     right_column = ui_state.developer_ui in (DeveloperUiState.RIGHT, DeveloperUiState.BOTH)
-    y = road.y + road.height - GROUP_HEIGHT - 32 - (61 if bottom_bar else 0)
+    y = road.y + road.height - size.height - 32 - (61 if bottom_bar else 0)
     x = road.x + (RocketFuel.BAR_WIDTH + 16 if ui_state.rocket_fuel else 32)
     # The right-hand position can intersect the arc with the sidebar or telemetry open.
     if rhd and not ui_state.torque_bar:
-      x = right - GROUP_WIDTH - 32 - (230 if right_column else 0)
-  return rl.Rectangle(x, y, GROUP_WIDTH, GROUP_HEIGHT)
+      x = right - width - 32 - (230 if right_column else 0)
+    if ui_state.torque_bar:
+      # Keep the chosen icon size. Only tighten spacing if the sidebar narrows the road.
+      width = min(width, road.x + road.width / 2 - 445 - x)
+  return rl.Rectangle(x, y, width, size.height)
 
 
 class RoadModel(FourModelRenderer):
@@ -123,16 +141,16 @@ class RoadModel(FourModelRenderer):
 
 class CompactLongIndicator(LongIndicator):
   """Use the original lead detection, personality animation and stock cruise dial at 3X size."""
-  SCALE = 1.20
+  def __init__(self, scale: float):
+    self._icon_scale = scale
+    super().__init__()
 
-  @staticmethod
-  def _texture(name: str, width: int, height: int) -> rl.Texture:
-    return LongIndicator._texture(name, round(width * CompactLongIndicator.SCALE), round(height * CompactLongIndicator.SCALE))
+  def _texture(self, name: str, width: int, height: int) -> rl.Texture:
+    return LongIndicator._texture(name, round(width * self._icon_scale), round(height * self._icon_scale))
 
-  @staticmethod
-  def _draw_centered(texture: rl.Texture, rect: rl.Rectangle, y: float, alpha: float) -> None:
+  def _draw_centered(self, texture: rl.Texture, rect: rl.Rectangle, y: float, alpha: float) -> None:
     cx, cy = rect.x + rect.width / 2, rect.y + rect.height / 2
-    pos = rl.Vector2(cx - texture.width / 2, cy + (y - 120) * CompactLongIndicator.SCALE - texture.height / 2)
+    pos = rl.Vector2(cx - texture.width / 2, cy + (y - 120) * self._icon_scale - texture.height / 2)
     if alpha < 0.01:
       return
     tint = rl.Color(220, 135, 255, round(alpha * 255)) if ui_state.status == UIStatus.LONG_ONLY else rl.Color(255, 255, 255, round(alpha * 255))
@@ -141,13 +159,14 @@ class CompactLongIndicator(LongIndicator):
 
 
 class FourStatus:
-  def __init__(self):
+  def __init__(self, layout: DrivingLayout):
+    self.size = SIZES[layout]
     self.driver = DriverStateRendererSP(in_panel=True)
-    self.long = CompactLongIndicator()
+    self.long = CompactLongIndicator(self.size.long_scale)
     self.long.set_should_draw(True)
     self.long.set_enabled(False)
-    self.wheel = gui_app.texture("icons_mici/wheel.png", WHEEL_SIZE, WHEEL_SIZE)
-    self.highlight = glow_highlight_texture("icons_mici/wheel.png", WHEEL_SIZE)
+    self.wheel = gui_app.texture("icons_mici/wheel.png", self.size.wheel, self.size.wheel)
+    self.highlight = glow_highlight_texture("icons_mici/wheel.png", self.size.wheel)
     self._status = StatusFade(0.1)
     self._started_time = None
 
@@ -163,21 +182,23 @@ class FourStatus:
     live = all(fresh(k, now) for k in ("selfdriveState", "selfdriveStateSP", "carState"))
     warning = bool(alert and (alert.status != AlertStatus.normal or alert.visual_alert == car.CarControl.HUDControl.VisualAlert.steerRequired))
     dm_warning = bool(warning and alert and alert.alert_type.split('/')[0] in ('driverDistracted2', 'driverDistracted3'))
-    top = ui_state.driving_layout == DrivingLayout.FOUR_TOP or alert is not None
-    rect = status_rect(road, top, ui_state.sm["driverMonitoringState"].isRHD)
+    top = alert is not None
+    rect = status_rect(road, self.size, top, ui_state.sm["driverMonitoringState"].isRHD)
     if not top:
       rl.draw_rectangle_rounded(rect, 0.75, 16, rl.Color(7, 11, 14, 166))
       rl.draw_rectangle_rounded_lines_ex(rect, 0.75, 16, 2, rl.Color(255, 255, 255, 50))
     cx, cy = rect.x + rect.width / 2, rect.y + rect.height / 2
+    icon = self.size.driver
+    spacing = (rect.width - icon - 30) / 2
     if live:
       self.driver.set_warning(dm_warning)
-      self.driver.render(rl.Rectangle(cx - CELL * 1.5, cy - CELL / 2, CELL, CELL))
+      self.driver.render(rl.Rectangle(cx - spacing - icon / 2, cy - icon / 2, icon, icon))
       radar = ui_state.sm["radarState"]
       self.long.set_has_lead(fresh("radarState", now) and (radar.leadOne.present or radar.leadTwo.present))
       self.long.render(rect)
     else:
       self.driver._reset()
-    self._draw_wheel(cx + CELL, cy, live, warning and not dm_warning)
+    self._draw_wheel(cx + spacing, cy, live, warning and not dm_warning)
 
   def _draw_wheel(self, x: float, y: float, live: bool, warning: bool):
     angle = ui_state.sm['carState'].steeringAngleDeg
@@ -188,9 +209,9 @@ class FourStatus:
     if warning:
       color = PERSON_ORANGE
     alpha = 255 if active or warning else round(255 * DIMMED_ICON_ALPHA)
-    src = rl.Rectangle(0, 0, WHEEL_SIZE, WHEEL_SIZE)
-    dst = rl.Rectangle(x, y, WHEEL_SIZE, WHEEL_SIZE)
-    pivot = rl.Vector2(WHEEL_SIZE / 2, WHEEL_SIZE / 2)
+    src = rl.Rectangle(0, 0, self.size.wheel, self.size.wheel)
+    dst = rl.Rectangle(x, y, self.size.wheel, self.size.wheel)
+    pivot = rl.Vector2(self.size.wheel / 2, self.size.wheel / 2)
     rl.draw_texture_pro(self.wheel, src, dst, pivot, rotation, rl.Color(color.r, color.g, color.b, alpha))
     if active:
       rl.draw_texture_pro(self.highlight, src, dst, pivot, rotation, rl.WHITE)

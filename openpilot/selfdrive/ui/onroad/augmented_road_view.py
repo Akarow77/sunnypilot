@@ -55,7 +55,7 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
     self._content_rect = rl.Rectangle()
 
     self.model_renderer = ModelRenderer()
-    self._four_status: FourStatus | None = None
+    self._four_status: dict[int, FourStatus] = {}
     self._hud_renderer = HudRenderer()
     self.alert_renderer = AlertRenderer()
     self.driver_state_renderer = DriverStateRenderer()
@@ -70,8 +70,9 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
     # Update calibration before rendering
     self._update_calibration()
 
-    if ui_state.driving_layout and self._four_status is None:
-      self._four_status = FourStatus()
+    layout = ui_state.driving_layout
+    if layout and layout not in self._four_status:
+      self._four_status[layout] = FourStatus(layout)
     if bool(ui_state.driving_layout) != isinstance(self.model_renderer, RoadModel):
       self.model_renderer = RoadModel() if ui_state.driving_layout else ModelRenderer()
       self._matrix_cache_key = None
@@ -99,8 +100,8 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
         self.model_renderer.render(self._content_rect)
       AugmentedRoadViewSP.update_fade_out_bottom_overlay(self, self._content_rect)
       self._hud_renderer.render(self._content_rect)
-      if ui_state.driving_layout and self._four_status is not None:
-        self._four_status.render(self._content_rect)
+      if layout:
+        self._four_status[layout].render(self._content_rect)
       self.alert_renderer.render(self._content_rect)
       if not ui_state.driving_layout:
         self.driver_state_renderer.render(self._content_rect)

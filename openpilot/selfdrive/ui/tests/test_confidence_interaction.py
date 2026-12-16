@@ -59,6 +59,8 @@ class TestConfidenceInteraction(unittest.TestCase):
                             'status': UIStatus.LAT_ONLY, 'is_body': False}.items():
       setattr(self.state, name, value)
     self.state.is_offroad = lambda: False
+    self.assertEqual(self.params.get("DrivingLayout", return_default=True), DrivingLayout.FOUR_MEDIUM)
+    self.params.put("DrivingLayout", 0, block=True)  # test the classic gauge and sidebar independently
     self.state.update_params()
 
     class Messages(dict):
@@ -198,8 +200,8 @@ class TestConfidenceInteraction(unittest.TestCase):
     self.assertEqual(self.state.driving_layout, DrivingLayout.CLASSIC)
     settings = visuals.VisualsLayout()
     action = settings._driving_layout.action_item
-    action.set_rect(rl.Rectangle(50, 30, 3 * action.button_width, 150))
-    for expected in (DrivingLayout.FOUR_TOP, DrivingLayout.FOUR_BOTTOM, DrivingLayout.CLASSIC):
+    action.set_rect(rl.Rectangle(50, 30, 4 * action.button_width, 150))
+    for expected in (DrivingLayout.FOUR_SMALL, DrivingLayout.FOUR_MEDIUM, DrivingLayout.FOUR_LARGE, DrivingLayout.CLASSIC):
       action._handle_mouse_release(MousePos(50 + action.button_width * (expected + 0.5), 105))
       deadline = time.monotonic() + 1
       while self.params.get("DrivingLayout", return_default=True) != expected and time.monotonic() < deadline:
