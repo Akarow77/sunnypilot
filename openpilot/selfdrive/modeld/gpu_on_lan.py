@@ -13,12 +13,15 @@ Failed). Unlike the chestnut's it is ready for that, and fills in until a stall 
 """
 import base64
 import contextlib
+import fcntl
 import http.client
 import json
 import math
 import pickle
 import random
 import socket
+import struct
+import sys
 import time
 from collections.abc import Callable
 from typing import TypeVar, cast
@@ -39,6 +42,8 @@ MODEL_NAME = "driving_policy"
 TIMEOUT_S = 3.0  # like the chestnut's HCQDEV_WAIT_TIMEOUT_MS
 CONNECT_RETRY_S = 1.0
 SEND_S = 0.01  # a frame is 393 kB: 3 ms on the cable
+ALMOST_SENT = 64 << 10  # bytes that the server hasn't confirmed yet: what the USB Ethernet adapter's driver has handed over already
+LOG_FRAMES = 1200  # a minute
 
 # the fail-safe
 LATE_S = 0.1  # the on-device model drives a frame whose answer takes longer: two camera frames. On real drives 1 of 3000 does
@@ -185,6 +190,20 @@ class Connection:
     while self._to_send:
       self._to_send = self._to_send[self._wait(lambda: cast(socket.socket, self._sock).send(self._to_send), deadline):]
 
+  def _unconfirmed(self) -> int:
+    """Bytes of the request that the server hasn't confirmed to have."""
+    assert self._sock is not None
+    if sys.platform == 'darwin':
+      return self._sock.getsockopt(socket.SOL_SOCKET, 0x1024)  # SO_NWRITE
+    return struct.unpack('i', fcntl.ioctl(self._sock, 0x5411, bytes(4)))[0]  # SIOCOUTQ
+
+  def _wait_until_sent(self, deadline: float) -> None:
+    """Sleeps until the server has almost all of the request. The kernel sends a part of it from the core that modeld holds with real-time
+    priority, so it is stuck while modeld works. With that, answers took 6 ms longer on the road."""
+    with contextlib.suppress(Exception):  # it only makes the answer come sooner: whatever goes wrong with it, the big model drives on
+      while time.monotonic() < deadline and self._unconfirmed() > ALMOST_SENT:
+        time.sleep(.0002)
+
   def _read_response(self, deadline: float) -> tuple[int, dict[str, str], bytes]:
     buf = self._received
     while True:
@@ -305,6 +324,7 @@ class GpuOnLan(Connection):
     self._asked_at: float | None = None  # for the frame that has no answer yet
     self._in_time = 0  # answers that were there before the next frame, in a row
     self._since_desire = SETTLED_FRAMES
+    self._took, self._frames = np.zeros((LOG_FRAMES, 3)), 0  # ms, the steps of each
     self._drove = True
     self._lateral: float | None = None  # what the last frame asked for
     self._fade = 0.
@@ -332,8 +352,13 @@ class GpuOnLan(Connection):
       self.request(new_img, desire, traffic_convention, action_t)
       return self.outputs(deadline)
 
+    begin = time.monotonic()
     asked = self._ask(new_img, desire, traffic_convention, action_t)  # first: the server works while the GPU here does
+    if asked and self.driving:
+      self._wait_until_sent(begin + SEND_S)
+    sent = time.monotonic()
     self.own.start(new_img=new_img, desire=desire, traffic_convention=traffic_convention, action_t=action_t)
+    started = time.monotonic()
     self._since_desire = 0 if np.any(desire) else self._since_desire + 1
     # while the on-device model drives, nobody waits for the server until it has caught up: _ask() takes the answer with the next frame
     big = self._answer(LATE_S) if asked and (self.driving or self._caught_up()) else None
@@ -345,7 +370,16 @@ class GpuOnLan(Connection):
         outputs = own
     assert outputs is not None
     self._fade_out(outputs)
+    if self.driving:
+      self._log_steps(begin, sent, started, time.monotonic())
     return outputs
+
+  def _log_steps(self, *at: float) -> None:
+    self._took[self._frames % LOG_FRAMES] = np.diff(at) * 1e3
+    self._frames += 1
+    if self._frames % LOG_FRAMES == 0:
+      mean, longest = self._took.mean(axis=0).round(1).tolist(), self._took.max(axis=0).round(1).tolist()
+      cloudlog.info(f"gpu on lan: ms to send a frame, start the on-device model and get the answer: {mean}, at most {longest}")
 
   def _ask(self, *inputs: np.ndarray) -> bool:
     """Whether the server works on this frame. While it owes the answer to an earlier one it doesn't get it."""

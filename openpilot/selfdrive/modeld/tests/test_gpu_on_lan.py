@@ -298,6 +298,68 @@ class TestFailSafe(OpenpilotTestCase):
       assert frame()[0] == "own"
     assert 1.9 < time.monotonic() - begin < 2.2
 
+  def test_on_device_model_starts_once_the_frame_is_sent(self, lan, monkeypatch):
+    from openpilot.selfdrive.modeld import gpu_on_lan
+    server = Server(lambda n, send: send(.08 if n == 5 else 0))
+    server.outputs = lambda n: np.zeros(2, np.float32)
+    lan, frame, until = lan(server)
+    left, at_start = [], []
+    own_start = lan.own.start
+    monkeypatch.setattr(lan.own, "start", lambda **given: (at_start.append(left[-1] if left else None), own_start(**given)))
+
+    def unconfirmed():
+      left.append(max(0, 393_000 - 100_000 * len(left)))
+      return left[-1]
+    monkeypatch.setattr(lan, "_unconfirmed", unconfirmed)
+    for _ in range(4):
+      left.clear()
+      assert frame()[0] == "big"
+    assert at_start == 4 * [0] and len(left) == 5  # 393, 293, 193, 93 and 0 kB
+    until("own")
+    left.clear()
+    assert all(frame()[0] == "own" for _ in range(5)) and left == []  # it doesn't wait for that while it drives itself
+
+    def broken():
+      raise AttributeError("not on this system")
+    until("big")
+    for never in (lambda: 1 << 20, broken):  # a link that is stuck, and a system that can't tell
+      monkeypatch.setattr(lan, "_unconfirmed", never)
+      begin = time.monotonic()
+      assert frame()[0] == "big" and time.monotonic() - begin < gpu_on_lan.SEND_S + .03
+    assert lan.failed is None
+
+  def test_unconfirmed_bytes(self):
+    from openpilot.selfdrive.modeld.gpu_on_lan import Connection
+    link = Connection("1.2.3.4")
+    link._sock, server = self._tcp_pair()
+    link._sock.setblocking(False)
+    sent = link._sock.send(bytes(1 << 22))  # what fits, and the server doesn't read
+    assert 0 < link._unconfirmed() <= sent
+    server.setblocking(True)
+    got = 0
+    while got < sent:
+      got += len(server.recv(1 << 20))
+    time.sleep(.05)
+    assert link._unconfirmed() == 0
+    link._sock.close()
+    server.close()
+
+  @staticmethod
+  def _tcp_pair():
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+      client = socket.create_connection(listener.getsockname())
+      return client, listener.accept()[0]
+
+  def test_steps_are_logged_once_a_minute(self, lan, monkeypatch):
+    from openpilot.selfdrive.modeld import gpu_on_lan
+    said = []
+    monkeypatch.setattr(gpu_on_lan, "LOG_FRAMES", 10)
+    monkeypatch.setattr(gpu_on_lan.cloudlog, "info", said.append)
+    _, frame, _ = lan(Server())
+    for _ in range(25):
+      frame()
+    assert len(said) == 2 and "gpu on lan: ms to send a frame" in said[0]
+
   def test_on_device_model_does_not_wait_for_the_server(self, lan):
     server = Server(lambda n, send: send(.08 if n >= 5 and n % 3 == 0 else 0))
     lan, frame, until = lan(server)
@@ -311,7 +373,7 @@ class TestFailSafe(OpenpilotTestCase):
 
   def test_server_that_recovers_has_not_failed(self, lan, monkeypatch):
     from openpilot.selfdrive.modeld import gpu_on_lan
-    monkeypatch.setattr(gpu_on_lan, "HISTORY_FRAMES", 30)
+    monkeypatch.setattr(gpu_on_lan, "HISTORY_FRAMES", 15)
     slow = [True]
     server = Server(lambda n, send: send(.08 if slow[0] and n >= 5 and n % 3 == 0 else 0))
     server.outputs = lambda n: np.zeros(2, np.float32)
@@ -321,8 +383,9 @@ class TestFailSafe(OpenpilotTestCase):
     while time.monotonic() - begin < 1.85:  # close to the limit, and the history that is missing goes past it
       assert frame()[0] == "own"
     slow[0] = False
-    until("big")
-    assert lan.failed is None and lan.active == [] and time.monotonic() - begin > 2.
+    while time.monotonic() - begin < 4. and frame()[0] == "own":
+      time.sleep(.015)  # an answer is there by the next frame on a busy computer too
+    assert lan.failed is None and lan.active == [] and 2. < time.monotonic() - begin < 4.
 
   def test_errors_are_failures_at_once(self, lan):
     start = lan
