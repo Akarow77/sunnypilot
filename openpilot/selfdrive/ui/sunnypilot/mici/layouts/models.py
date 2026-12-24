@@ -15,7 +15,7 @@ from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigParamContro
 from openpilot.selfdrive.ui.ui_state import ui_state, device
 from openpilot.selfdrive.ui.sunnypilot.ui_state import LanGpuState
 from openpilot.selfdrive.ui.sunnypilot.model_info import (active_source, big_model_state, bundles_for_source, carrying_model,
-                                                           default_model_name, model_cache_size_mb, model_info, queued_name,
+                                                           default_model_name, lan_gpu_slot, model_cache_size_mb, model_info, queued_name,
                                                            refresh_in_progress, refresh_model_list)
 from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.multilang import tr
@@ -38,6 +38,9 @@ def _model_info() -> tuple[str, str, str]:
               LanGpuState.FALLBACK: tr("unavailable")}.get(ui_state.lan_gpu_state)
   if lan_info is not None:
     return active_text, tr("lan gpu"), lan_info
+  if (lan_slot := lan_gpu_slot()) is not None:  # between drives
+    name, lan_state = lan_slot
+    return name.lower() if lan_state == 'ready' else active_text, tr("lan gpu"), {'ready': tr("ready"), 'missing': tr("not found")}.get(lan_state, "...")
   if state == 'failed':
     return active_text, tr("big model"), tr("unavailable")
   if state == 'loading':

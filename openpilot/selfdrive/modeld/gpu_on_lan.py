@@ -42,6 +42,26 @@ def parse_host(target: str) -> tuple[str, int]:
   return target, DEFAULT_PORT
 
 
+def server_model(target: str, timeout: float = 1.0) -> str | None:
+  """The model the server runs now, by the name it reports ("" if it reports none), or None if no server answers.
+  For the settings between drives: modeld asks for itself when a drive starts."""
+  host, port = parse_host(target.strip() or USB_TARGET)
+  if host.lower() == USB_TARGET:
+    host = usb_network.peer_address()
+  if host is None:
+    return None
+  conn = http.client.HTTPConnection(host, port, timeout=timeout)
+  try:
+    conn.request("GET", f"/v2/models/{MODEL_NAME}")
+    resp = conn.getresponse()
+    meta = json.loads(resp.read())
+    return (meta["parameters"].get("model_name") or "") if resp.status == 200 else None
+  except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+    return None
+  finally:
+    conn.close()
+
+
 def encode_infer_request(seq: int, sequence_id: int, start: bool, tensors: dict[str, np.ndarray]) -> tuple[bytes, int]:
   datatypes = {np.dtype(np.uint8): "UINT8", np.dtype(np.float32): "FP32"}
   header = {

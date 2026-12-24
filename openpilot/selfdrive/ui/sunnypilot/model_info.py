@@ -6,9 +6,11 @@ See the LICENSE.md file in the root directory for more details.
 """
 import contextlib
 import os
+import threading
 import time
 
 from openpilot.common.hardware.hw import Paths
+from openpilot.selfdrive.modeld.gpu_on_lan import server_model
 from openpilot.selfdrive.ui.sunnypilot.ui_state import LanGpuState
 from openpilot.selfdrive.ui.ui_state import ui_state, ChestnutState
 from openpilot.sunnypilot.models.fetcher import get_cached_bundles
@@ -55,9 +57,55 @@ def big_model_state() -> str | None:
           ChestnutState.LOADING: 'loading'}.get(ui_state.chestnut_state)
 
 
+class LanGpuServer:
+  """What the lan gpu server runs between drives, when only the server knows. Asked while a page that shows it is open."""
+  ASK_EVERY = 3.0
+
+  def __init__(self):
+    self.model: str | None = None  # None: no answer
+    self.answered = False  # either way, since the page opened
+    self._asked: float | None = None
+    self._asking = False
+
+  def poll(self) -> None:
+    now = time.monotonic()
+    if self._asking or (self._asked is not None and now - self._asked < self.ASK_EVERY):
+      return
+    if self._asked is None or now - self._asked > 4 * self.ASK_EVERY:  # the page was closed: what it showed may be old
+      self.model, self.answered = None, False
+    self._asked, self._asking = now, True
+    threading.Thread(target=self._ask, daemon=True).start()
+
+  def _ask(self) -> None:
+    try:
+      self.model = server_model(ui_state.params.get("GpuOnLanHost") or "usb")
+      self.answered = True
+    finally:
+      self._asking = False
+
+
+lan_gpu_server = LanGpuServer()
+
+
 def lan_gpu_model_name() -> str:
   """The big model the lan gpu server runs, by the name it reports."""
-  return ui_state.lan_gpu_model or tr("big model")
+  if ui_state.lan_gpu_state == LanGpuState.READY:
+    return lan_gpu_server.model or tr("big model")
+  return ui_state.lan_gpu_model or lan_gpu_server.model or tr("big model")
+
+
+def lan_gpu_slot() -> tuple[str, str] | None:
+  """(text, state) for the big model's place on the models page while lan gpu is on, or None. The state is 'driving', 'loading',
+  'failed', 'ready' (the server answers, between drives), 'missing' (it doesn't) or 'asking'."""
+  state = ui_state.lan_gpu_state
+  if state == LanGpuState.DISABLED:
+    return None
+  if state == LanGpuState.READY:
+    lan_gpu_server.poll()
+    if lan_gpu_server.model is not None:
+      return lan_gpu_model_name(), 'ready'
+    return (tr("no lan gpu server found"), 'missing') if lan_gpu_server.answered else (tr("looking for the lan gpu server..."), 'asking')
+  return lan_gpu_model_name(), {LanGpuState.ACTIVE: 'driving', LanGpuState.CONNECTING: 'loading', LanGpuState.FALLBACK: 'failed'}[state]
 
 
 def carrying_model() -> tuple[str | None, str | None, str | None]:

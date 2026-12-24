@@ -1,4 +1,6 @@
+import http.server
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -58,6 +60,33 @@ def test_parse_host():
   assert parse_host(" mac.local:9000 ") == ("mac.local", 9000)
   assert parse_host("[fe80::1]:8001") == ("fe80::1", 8001)
   assert parse_host("[fe80::1]") == ("fe80::1", DEFAULT_PORT)
+
+
+def test_server_model():
+  from openpilot.selfdrive.modeld.gpu_on_lan import server_model
+  reply = [200, b'{"parameters": {"model_name": "Springbock Model", "output_slices": "{}"}}']
+
+  class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+      assert self.path == "/v2/models/driving_policy"
+      self.send_response(reply[0])
+      self.end_headers()
+      self.wfile.write(reply[1])
+
+    def log_message(self, *_):
+      pass
+
+  server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+  threading.Thread(target=server.serve_forever, daemon=True).start()
+  target = f"127.0.0.1:{server.server_port}"
+  assert server_model(target) == "Springbock Model"
+  reply[1] = b'{"parameters": {}}'
+  assert server_model(target) == ""  # it answers, without a name
+  for reply[0], reply[1] in ((503, b'{"parameters": {"model_name": "x"}}'), (200, b"not json"), (200, b"[]")):
+    assert server_model(target) is None
+  server.shutdown()
+  server.server_close()
+  assert server_model(target, timeout=.2) is None
 
 
 def test_request_layout():

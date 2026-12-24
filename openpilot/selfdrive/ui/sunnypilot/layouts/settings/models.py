@@ -13,8 +13,8 @@ from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_selected
 from openpilot.common.constants import CV
 from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.selfdrive.ui.sunnypilot.model_info import (big_model_state, bundles_for_source, carrying_model, default_model_name,
-                                                           lan_gpu_model_name, model_cache_size_mb, queued_name, refresh_in_progress,
-                                                           refresh_model_list)
+                                                           lan_gpu_model_name, lan_gpu_slot, model_cache_size_mb, queued_name,
+                                                           refresh_in_progress, refresh_model_list)
 from openpilot.selfdrive.ui.sunnypilot.ui_state import LanGpuState
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.application import gui_app
@@ -31,6 +31,8 @@ from openpilot.system.ui.sunnypilot.widgets.tree_dialog import TreeOptionDialog,
 
 if gui_app.sunnypilot_ui():
   from openpilot.system.ui.sunnypilot.widgets.list_view import button_item_sp as button_item
+
+LAN_GPU_COLORS = {'driving': ON_COLOR, 'loading': rl.GOLD, 'failed': rl.RED, 'missing': rl.GOLD}
 
 
 class ModelsLayout(Widget):
@@ -182,6 +184,7 @@ class ModelsLayout(Widget):
     driving (runner-matched, so a failed Default big greens neither slot), an empty
     slot shows its default."""
     big_state = big_model_state()
+    lan_slot = lan_gpu_slot()
     carry_source, carry_internal, _ = carrying_model()
     segments = []
     for source, label in (("qcom", tr("small")), ("chestnut", tr("big"))):
@@ -191,7 +194,9 @@ class ModelsLayout(Widget):
       name = bundle.internalName if bundle else default_model_name(source)
       color = ON_COLOR if (source == carry_source and name == carry_internal) else rl.LIGHTGRAY
       name = "● " + name
-      if source == "chestnut":
+      if source == "chestnut" and lan_slot is not None:
+        name, color = "● " + lan_slot[0], LAN_GPU_COLORS.get(lan_slot[1], rl.LIGHTGRAY)
+      elif source == "chestnut":
         if big_state == 'failed':
           color = rl.RED
         elif big_state == 'loading':
@@ -250,6 +255,11 @@ class ModelsLayout(Widget):
       return tr("Connecting to the lan gpu server.")
     if state == LanGpuState.FALLBACK:
       return tr("lan gpu server unavailable, {} is driving until the next drive.").format(small)
+    name, server = lan_gpu_slot()
+    if server == 'missing':
+      return tr("No lan gpu server answers. Without one, {} drives.").format(small)
+    if server == 'ready':
+      return tr("{} will drive on the lan gpu server. If it fails, {} takes over until the next drive.").format(name, small)
     return tr("The big model on the lan gpu server will drive. If it fails, {} takes over until the next drive.").format(small)
 
   @staticmethod
@@ -377,10 +387,13 @@ class ModelsLayout(Widget):
     self._handle_bundle_download_progress()
 
     carry_source, _, carry_display = carrying_model()
+    lan_slot = lan_gpu_slot()
     for item, item_source in ((self.small_model_item, "qcom"), (self.big_model_item, "chestnut")):
       bundle = get_selected_bundle(ui_state.params, item_source)
       name = bundle.displayName if bundle else default_model_name(item_source)
       color = ON_COLOR if (item_source == carry_source and name == carry_display) else style.ITEM_TEXT_VALUE_COLOR
+      if item_source == "chestnut" and lan_slot is not None:
+        name, color = lan_slot[0], LAN_GPU_COLORS.get(lan_slot[1], style.ITEM_TEXT_VALUE_COLOR)
       item.action_item.set_value(name, color)
 
     note = self._status_note()
@@ -390,7 +403,8 @@ class ModelsLayout(Widget):
 
     offroad = ui_state.is_offroad()
     self.small_model_item.action_item.set_enabled(offroad)
-    self.big_model_item.action_item.set_enabled(offroad)
+    self.big_model_item.action_item.set_enabled(offroad and lan_slot is None)
+    self.big_model_item.set_description("" if lan_slot is None else tr("Runs on the lan gpu server. Choose the model there."))
     self.small_model_item.set_description("" if offroad else tr("Only available when vehicle is off, or always offroad mode is on"))
 
     # manager is offroad-only, so an onroad clear would never be serviced
