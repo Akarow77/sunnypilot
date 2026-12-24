@@ -298,6 +298,32 @@ class TestFailSafe(OpenpilotTestCase):
       assert frame()[0] == "own"
     assert 1.9 < time.monotonic() - begin < 2.2
 
+  def test_on_device_model_does_not_wait_for_the_server(self, lan):
+    server = Server(lambda n, send: send(.08 if n >= 5 and n % 3 == 0 else 0))
+    lan, frame, until = lan(server)
+    until("own")
+    took = []
+    for _ in range(100):
+      begin = time.monotonic()
+      assert frame()[0] == "own"
+      took.append(time.monotonic() - begin)
+    assert np.median(took) < .015 and np.percentile(took, 95) < .025 and len(server.frames) > 20  # .005 of it is the test's own
+
+  def test_server_that_recovers_has_not_failed(self, lan, monkeypatch):
+    from openpilot.selfdrive.modeld import gpu_on_lan
+    monkeypatch.setattr(gpu_on_lan, "HISTORY_FRAMES", 30)
+    slow = [True]
+    server = Server(lambda n, send: send(.08 if slow[0] and n >= 5 and n % 3 == 0 else 0))
+    server.outputs = lambda n: np.zeros(2, np.float32)
+    lan, frame, until = lan(server)
+    until("own")
+    begin = time.monotonic()
+    while time.monotonic() - begin < 1.85:  # close to the limit, and the history that is missing goes past it
+      assert frame()[0] == "own"
+    slow[0] = False
+    until("big")
+    assert lan.failed is None and lan.active == [] and time.monotonic() - begin > 2.
+
   def test_errors_are_failures_at_once(self, lan):
     start = lan
     for what in ("closed", "other frame", "no outputs", "not finite"):
