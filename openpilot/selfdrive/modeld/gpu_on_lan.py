@@ -8,8 +8,9 @@ traffic_convention, action_t); the server keeps the state_* tensors, like Triton
 sequence state.
 
 It works like the chestnut: it connects while modeld starts (Big Model Loading), then the big model
-drives. After an error or a stall the on-device model drives for the rest of the drive (Big Model
-Failed). Unlike the chestnut's it is ready for that, and fills in until a stall counts as one (GpuOnLan).
+drives. After an error or 3 s without an answer the on-device model drives for the rest of the drive
+(Big Model Failed). With modeld it runs alongside until then, and fills in while answers are late (GpuOnLan).
+With modeld_v2 it doesn't.
 """
 import base64
 import contextlib
@@ -42,29 +43,33 @@ MODEL_NAME = "driving_policy"
 TIMEOUT_S = 3.0  # like the chestnut's HCQDEV_WAIT_TIMEOUT_MS
 CONNECT_RETRY_S = 1.0
 SEND_S = 0.01  # a frame is 393 kB: 3 ms on the cable
-ALMOST_SENT = 64 << 10  # bytes that the server hasn't confirmed yet: what the USB Ethernet adapter's driver has handed over already
+UNDER_WAY = 128 << 10  # bytes: when the server has confirmed as many, the rest of a frame leaves without modeld's core. It is twice what the
+                       # USB Ethernet adapter's driver takes at once
 LOG_FRAMES = 1200  # a minute
 
 # the fail-safe
-LATE_S = 0.1  # the on-device model drives a frame whose answer takes longer: two camera frames. On real drives 1 of 3000 does
-SLOW_S = 60.  # a server that is still late by then has failed as well, or one that is in time for as long and can't take over. On a real
-              # drive every 12th answer or so was late for 41 s, and then none for 24 minutes
-HISTORY_FRAMES = 128  # what the big models look back on
+LATE_S = 0.1  # the on-device model drives a frame whose answer takes longer: two camera frames. On real drives 2 of 109,000 did, but for one
+              # stretch of 41 s in which every 12th or so did
+KEEP_UP_S = 0.04  # and it drives if they take longer than this on average: about where modeld doesn't get done within the camera's 50 ms
+KEEP_UP_FRAMES = 20  # the time constant of that average. On three real drives it was 30, 32 and 38 ms at most, and 42 in that stretch
+SLOW_S = 60.  # the big model has failed if the server doesn't get fit for it to drive for as long
+FILL_INS = 3  # or if the on-device model has to fill in as many times, each but the first within SLOW_S after the big model had returned
+HISTORY_FRAMES = 132  # what the big models look back on
 SETTLED_FRAMES = 200  # after a lane change or turn began: they take 10 s at most
 LAT_AGREE = 0.3  # m/s^2, what the two models may differ in when the big one drives again
 LONG_AGREE = 0.5
 FADE_S = 0.3
+FADE_MAX = 1.  # m/s^2: a model that asks for something else altogether may have been failing already
 
 
 def parse_host(target: str) -> tuple[str, int]:
-  target = target.strip()
-  if target.startswith('['):  # [v6]:port
-    host, _, port = target[1:].partition(']')
-    return host, int(port.lstrip(':') or DEFAULT_PORT)
-  if target.count(':') == 1:
-    host, port = target.split(':')
-    return host, int(port)
-  return target, DEFAULT_PORT
+  host, port = target.strip(), ''
+  if host.startswith('['):  # [v6]:port
+    host, _, port = host[1:].partition(']')
+  elif host.count(':') == 1:
+    host, _, port = host.partition(':')
+  port = port.strip(': ')
+  return host, int(port) if port.isdecimal() else DEFAULT_PORT  # the settings take any text
 
 
 def server_model(target: str, timeout: float = 1.0) -> str | None:
@@ -75,16 +80,14 @@ def server_model(target: str, timeout: float = 1.0) -> str | None:
     host = usb_network.peer_address()
   if host is None:
     return None
-  conn = http.client.HTTPConnection(host, port, timeout=timeout)
   try:
-    conn.request("GET", f"/v2/models/{MODEL_NAME}")
-    resp = conn.getresponse()
-    meta = json.loads(resp.read())
-    return (meta["parameters"].get("model_name") or "") if resp.status == 200 else None
+    with contextlib.closing(http.client.HTTPConnection(host, port, timeout=timeout)) as conn:
+      conn.request("GET", f"/v2/models/{MODEL_NAME}")
+      resp = conn.getresponse()
+      meta = json.loads(resp.read())
+      return (meta["parameters"].get("model_name") or "") if resp.status == 200 else None
   except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
     return None
-  finally:
-    conn.close()
 
 
 def modeld_runs() -> bool:
@@ -123,6 +126,8 @@ class Connection:
     self.server_slices: dict[str, slice] = {}
     self.model_name: str | None = None  # what the server says it runs, e.g. "Cinque Terre Model v2"
     self._input_shapes: dict[str, list[int]] = {}  # the server model's, from its metadata
+    self._output_size = 0  # how many numbers it returns, from there as well. 0 if it doesn't say
+    self._history = 0  # frames that it has seen, as the server says with every answer
     self._sock: socket.socket | None = None
     self._to_send = memoryview(b"")  # of the request
     self._received = bytearray()  # of the response
@@ -167,13 +172,19 @@ class Connection:
     """The answer to the last request. Raises TimeoutError if it isn't there by then; it can be called again."""
     self._send(deadline)
     status, headers, body = self._read_response(deadline)
-    if status != 200:
-      raise ConnectionError(f"gpu on lan: infer failed: {status} {body[:200]!r}")
+    if status != 200 or "inference-header-content-length" not in headers:  # the server leaves the outputs out if they aren't finite
+      raise ConnectionError(f"gpu on lan: no outputs: {status} {body[:200]!r}")
     header, outputs = decode_infer_response(body, int(headers["inference-header-content-length"]))
     if header.get("id") != str(self._seq - 1):
       raise ConnectionError(f"gpu on lan: the answer is for frame {header.get('id')}, not {self._seq - 1}")
-    if len(outputs) == 0 or not np.all(np.isfinite(outputs)):  # the server leaves them out if they aren't
+    if len(outputs) == 0 or (self._output_size and len(outputs) != self._output_size):
+      raise RuntimeError(f"gpu on lan: {len(outputs)} model outputs, not {self._output_size}")
+    if not np.all(np.isfinite(outputs)):
       raise RuntimeError("gpu on lan: model output not finite")
+    history = header.get("parameters", {}).get("history_frames", self._history)
+    if history < self._history:  # it starts over without a word, e.g. when others use it and it runs out of sequences
+      raise RuntimeError(f"gpu on lan: the server's model has lost its history: {history} frames after {self._history}")
+    self._history = history
     return outputs
 
   def _wait(self, io: Callable[[], T], deadline: float) -> T:
@@ -191,18 +202,24 @@ class Connection:
       self._to_send = self._to_send[self._wait(lambda: cast(socket.socket, self._sock).send(self._to_send), deadline):]
 
   def _unconfirmed(self) -> int:
-    """Bytes of the request that the server hasn't confirmed to have."""
+    """Bytes of the request that the server hasn't confirmed to have, or 0 if the system can't tell."""
     assert self._sock is not None
-    if sys.platform == 'darwin':
-      return self._sock.getsockopt(socket.SOL_SOCKET, 0x1024)  # SO_NWRITE
-    return struct.unpack('i', fcntl.ioctl(self._sock, 0x5411, bytes(4)))[0]  # SIOCOUTQ
+    try:
+      if sys.platform == 'darwin':
+        return self._sock.getsockopt(socket.SOL_SOCKET, 0x1024)  # SO_NWRITE
+      return struct.unpack('i', fcntl.ioctl(self._sock, 0x5411, bytes(4)))[0]  # SIOCOUTQ
+    except Exception:  # it only makes the answer come sooner: whatever goes wrong with it, the big model drives on
+      return 0
 
-  def _wait_until_sent(self, deadline: float) -> None:
-    """Sleeps until the server has almost all of the request. The kernel sends a part of it from the core that modeld holds with real-time
-    priority, so it is stuck while modeld works. With that, answers took 6 ms longer on the road."""
-    with contextlib.suppress(Exception):  # it only makes the answer come sooner: whatever goes wrong with it, the big model drives on
-      while time.monotonic() < deadline and self._unconfirmed() > ALMOST_SENT:
-        time.sleep(.0002)
+  def _wait_until_under_way(self, deadline: float) -> None:
+    """Sleeps for .2 ms at least, and until the server has confirmed UNDER_WAY. The kernel begins to send on modeld's core, but not while a
+    real-time process like modeld is busy there. Once it has begun, the rest leaves from the core that serves the adapter. When modeld went on
+    without sleeping, answers took about 6 ms longer on the road."""
+    left = self._unconfirmed()
+    while True:
+      time.sleep(.0002)
+      if time.monotonic() >= deadline or self._unconfirmed() <= max(0, left - UNDER_WAY):
+        break
 
   def _read_response(self, deadline: float) -> tuple[int, dict[str, str], bytes]:
     buf = self._received
@@ -243,6 +260,8 @@ class Connection:
     self.server_slices = {k: slice(*v) for k, v in slices.items()}
     self.model_name = meta["parameters"].get("model_name")
     self._input_shapes = {i["name"]: i["shape"] for i in meta.get("inputs", [])}
+    shape = next((o["shape"] for o in meta.get("outputs", []) if o["name"] == "outputs"), [0])
+    self._output_size = max(0, math.prod(shape))  # some servers have a -1 in it
     conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     cloudlog.warning(f"gpu on lan: connected to {self.host}:{self.port}, model {meta['parameters'].get('model_checkpoint')}")
     return conn.sock
@@ -308,10 +327,13 @@ class GpuOnLan(Connection):
   has failed, and the on-device model drives for the rest of the drive (Big Model Failed).
 
   A chestnut that stalls leaves modeld without outputs until then, and with an on-device model that hasn't seen the road. Here that one runs
-  on every frame while the server works, so its history is always current, and it drives from the first frame on whose answer takes longer
-  than LATE_S. From then on nothing waits for the server. If that catches up before TIMEOUT_S, the big model drives again once it has seen
-  HISTORY_FRAMES without a gap and both ask for about the same. If it is still late after SLOW_S, it has failed too. modeld can't tell:
-  modelV2.big stays set.
+  on every frame while the server works, so its history is always current. It drives from the first frame on whose answer takes longer than
+  LATE_S, or once the answers take too long on average for modeld to keep up with the camera (KEEP_UP_S), and nothing waits for the server
+  until that has been in time for HISTORY_FRAMES in a row. Then its answers are waited for again, KEEP_UP_S at most, and once KEEP_UP_FRAMES in
+  a row were there by then, the big model drives from the first frame on for which both ask for about the same, but not within SETTLED_FRAMES
+  after a lane change or turn began.
+  If they never agree, the on-device model drives on, and only the log says so: GpuOnLanActive stays set while it fills in.
+  The big model has failed after SLOW_S or FILL_INS as well. modelV2.big stays set even then.
 
   modeld_v2's on-device model is another one, which this doesn't have: there infer() waits, and raises when the big model has failed.
   """
@@ -320,11 +342,17 @@ class GpuOnLan(Connection):
     self.driving = True  # the big model
     self.failed: Exception | None = None
     self.own: OnDeviceModel | None = None
-    self._late_since = 0.
+    self._params = Params()  # kept, because one that goes away waits until it has written to the disk
     self._asked_at: float | None = None  # for the frame that has no answer yet
-    self._in_time = 0  # answers that were there before the next frame, in a row
+    self._pace = 0.  # s, what the answers take on average while the big model drives
+    self._in_time = 0  # answers in a row that were there before the next frame
+    self._fit_at = 0.  # when the big model last drove, or could have
+    self._returned_at = -math.inf  # when the big model took over from it again
+    self._fill_ins = 0  # in a row, each but the first within SLOW_S after that
+    self._filled_in = 0  # frames, this time
+    self._apart: list[float] | None = None  # m/s^2, what the models differed in when that was last looked at
     self._since_desire = SETTLED_FRAMES
-    self._took, self._frames = np.zeros((LOG_FRAMES, 3)), 0  # ms, the steps of each
+    self._took, self._frames = np.zeros((LOG_FRAMES, 4)), 0  # what _log_steps() sums up
     self._drove = True
     self._lateral: float | None = None  # what the last frame asked for
     self._fade = 0.
@@ -354,37 +382,48 @@ class GpuOnLan(Connection):
 
     begin = time.monotonic()
     asked = self._ask(new_img, desire, traffic_convention, action_t)  # first: the server works while the GPU here does
-    if asked and self.driving:
-      self._wait_until_sent(begin + SEND_S)
+    waits = asked and (self.driving or self._in_time >= HISTORY_FRAMES)
+    if asked:
+      self._wait_until_under_way(begin + SEND_S if waits else begin)
     sent = time.monotonic()
     self.own.start(new_img=new_img, desire=desire, traffic_convention=traffic_convention, action_t=action_t)
-    started = time.monotonic()
+    started, left = time.monotonic(), self._unconfirmed() if asked else 0
     self._since_desire = 0 if np.any(desire) else self._since_desire + 1
-    # while the on-device model drives, nobody waits for the server until it has caught up: _ask() takes the answer with the next frame
-    big = self._answer(LATE_S) if asked and (self.driving or self._caught_up()) else None
+    # if nobody waits for it here, _ask() takes the answer with the next frame
+    big = self._answer(LATE_S if self.driving else KEEP_UP_S) if waits else None
+    if big is not None and (self.driving or self._is_fit()):
+      self._fit_at = time.monotonic()
     outputs = big
     if big is None or not self.driving:
       own = self.own.finish()  # not waited for while the big model drives
-      self.driving = big is not None and self._agree(big, own)
-      if not self.driving:
+      self.driving = big is not None and self._can_take_over(big, own)
+      if self.driving:
+        cloudlog.warning(f"gpu on lan: the big model drives again after {self._filled_in} frames")
+        self._returned_at = time.monotonic()
+      else:
         outputs = own
     assert outputs is not None
     self._fade_out(outputs)
     if self.driving:
-      self._log_steps(begin, sent, started, time.monotonic())
+      self._log_steps(left, begin, sent, started, time.monotonic())
+    elif self.failed is None:
+      self._filled_in += 1
+      if self._filled_in % LOG_FRAMES == 0:
+        cloudlog.info(f"gpu on lan: the on-device model has filled in for {self._filled_in} frames. The server was in time for the last " +
+                      f"{self._in_time}, and the models were apart by {self._apart} m/s^2")
     return outputs
 
-  def _log_steps(self, *at: float) -> None:
-    self._took[self._frames % LOG_FRAMES] = np.diff(at) * 1e3
+  def _log_steps(self, left: int, *at: float) -> None:
+    self._took[self._frames % LOG_FRAMES] = *(np.diff(at) * 1e3), left / 1e3
     self._frames += 1
     if self._frames % LOG_FRAMES == 0:
       mean, longest = self._took.mean(axis=0).round(1).tolist(), self._took.max(axis=0).round(1).tolist()
-      cloudlog.info(f"gpu on lan: ms to send a frame, start the on-device model and get the answer: {mean}, at most {longest}")
+      cloudlog.info("gpu on lan: ms until a frame is under way, to start the on-device model, and until the answer, and kB that were left to " +
+                    f"send in between: {mean}, at most {longest}")
 
   def _ask(self, *inputs: np.ndarray) -> bool:
     """Whether the server works on this frame. While it owes the answer to an earlier one it doesn't get it."""
-    catching_up = 0 < self._in_time < SLOW_S / DT_MDL
-    if self.failed is None and not self.driving and not catching_up and time.monotonic() - self._late_since > SLOW_S:
+    if self.failed is None and not self.driving and time.monotonic() - self._fit_at > SLOW_S:
       self._fail(TimeoutError(f"too slow for {SLOW_S:.0f} s"))
     if self.failed is not None or (self._asked_at is not None and self._answer(0.) is None):
       return False
@@ -404,42 +443,61 @@ class GpuOnLan(Connection):
       outputs = self.outputs(asked_at + after)
       self._asked_at = None
       self._in_time += 1
+      if self.driving:
+        self._pace += (time.monotonic() - asked_at - self._pace) / KEEP_UP_FRAMES
+        if self._pace > KEEP_UP_S:
+          self._late("too slow for the camera")
       return outputs
     except TimeoutError as e:
-      if self.driving:
-        cloudlog.warning("gpu on lan: late, the on-device model fills in")
-        self.driving, self._late_since = False, time.monotonic()
-      self._in_time = -1  # this answer doesn't count either
-      if time.monotonic() - asked_at > TIMEOUT_S:
+      if self.driving or after == 0.:
+        self._late("late")
+      else:  # it is too slow to drive, but may still be there before the next frame: look again in a second
+        self._in_time = HISTORY_FRAMES - KEEP_UP_FRAMES
+      if self.failed is None and time.monotonic() - asked_at > TIMEOUT_S:
         self._fail(e)
     except Exception as e:
       self._fail(e)
     return None
 
+  def _late(self, what: str) -> None:
+    self._in_time = -1  # this answer doesn't count either
+    if not self.driving:
+      return
+    cloudlog.warning(f"gpu on lan: {what}, the on-device model fills in")
+    now = time.monotonic()
+    self._fill_ins = self._fill_ins + 1 if now - self._returned_at < SLOW_S else 1
+    self.driving, self._fit_at, self._pace, self._filled_in = False, now, 0., 0
+    if self._fill_ins >= FILL_INS:
+      self._fail(TimeoutError(f"{what}, {FILL_INS} times in a row"))
+
   def _fail(self, error: Exception) -> None:
     cloudlog.error(f"gpu on lan failed, fall back to small: {type(error).__name__}: {error}")
     self.driving, self.failed = False, error
-    Params().put_bool("GpuOnLanActive", False)  # Big Model Failed
+    self._params.put_bool("GpuOnLanActive", False)  # Big Model Failed
 
-  def _caught_up(self) -> bool:
-    # not during a lane change or turn: the server may have missed how it began
-    return self._in_time >= HISTORY_FRAMES and self._since_desire >= SETTLED_FRAMES
+  def _is_fit(self) -> bool:
+    return self._in_time >= HISTORY_FRAMES + KEEP_UP_FRAMES
 
-  def _agree(self, big: np.ndarray, own: np.ndarray) -> bool:
+  def _can_take_over(self, big: np.ndarray, own: np.ndarray) -> bool:
     assert self.own is not None
-    if "action" not in self.server_slices or "action" not in self.own.output_slices:
+    if not self._is_fit() or self._since_desire < SETTLED_FRAMES:  # a desire: the server may have missed how it began
       return False
-    lateral, longitudinal = np.abs(big[self.server_slices["action"]][:2] - own[self.own.output_slices["action"]][:2])
-    return bool(lateral < LAT_AGREE and longitudinal < LONG_AGREE)
+    if "action" not in self.server_slices or "action" not in self.own.output_slices:
+      self._fail(RuntimeError("no way to compare the two models"))  # so it never takes over again
+      return False
+    big_asks, own_asks = big[self.server_slices["action"]][:2], own[self.own.output_slices["action"]][:2]
+    lateral, longitudinal = self._apart = np.abs(big_asks - own_asks).astype(float).round(2).tolist()
+    return lateral < LAT_AGREE and longitudinal < LONG_AGREE
 
   def _fade_out(self, outputs: np.ndarray) -> None:
-    """Where the models change, the difference in the lateral acceleration they ask for fades out instead of being a step."""
+    """Where the models change, the difference in the lateral acceleration they ask for fades out instead of being a step, up to FADE_MAX."""
     if "action" not in self.output_slices:
       self._lateral = None
       return
     i = self.output_slices["action"].start
     if self.driving != self._drove and self._lateral is not None:
-      self._fade = self._lateral - outputs[i]
+      apart = self._lateral - outputs[i]
+      self._fade = float(np.clip(apart, -FADE_MAX, FADE_MAX)) if np.isfinite(apart) else 0.
     outputs[i] += self._fade
     self._fade *= math.exp(-DT_MDL / FADE_S)
     self._drove, self._lateral = self.driving, outputs[i]
