@@ -36,6 +36,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.system.hardware import usb_network
 
 if TYPE_CHECKING:
+  from tinygrad import Tensor
   from openpilot.sunnypilot.modeld_v2.model_adapters import NativeTinygradAdapter
 
 T = TypeVar("T")
@@ -388,6 +389,7 @@ class NativeV2Standby:
     self.adapter = adapter
     self.output_slices: dict[str, slice] = adapter.vision_output_slices
     self.size = int(math.prod(adapter.outputs["outputs"].shape))
+    self._pending: Tensor | None = None
     self._result: np.ndarray | None = None
     # Host-side feedback would otherwise be fed by the remote model. Native queues
     # are private to the local adapter, including on frames the server wins.
@@ -417,12 +419,20 @@ class NativeV2Standby:
     if any(end > start for (_, end), (start, _) in itertools.pairwise(spans)):
       raise ValueError("overlapping V2 outputs")
 
-  def start(self, **_given: np.ndarray) -> None:
-    # The fused local graph still takes the original camera buffers, not the LAN
-    # image. Run once while the server works. Finish the download before handing
-    # buffers back to VisionIPC or allowing V2 to clear the next turn history.
+  def enqueue(self) -> None:
+    # The QCOM graph reads the original camera buffers. Keep ownership of them
+    # and the recurrent queues on modeld's thread until collect() completes.
+    if self._pending is not None:
+      raise RuntimeError("V2 standby is still using the previous frame")
     self._result = None
-    raw = self.adapter.run()
+    self._pending = self.adapter.run()
+    if self._pending is None:
+      raise RuntimeError("V2 standby submission returned no tensor")
+
+  def collect(self) -> None:
+    raw, self._pending = self._pending, None
+    if raw is None:
+      return
     try:
       out = raw.numpy().flatten()
       if out.size != self.size or out.dtype != np.float32 or not np.isfinite(out).all():
@@ -436,7 +446,12 @@ class NativeV2Standby:
         inputs[name], outputs[nxt] = outputs[nxt], inputs[name]
       raise
 
+  def start(self, **_given: np.ndarray) -> None:
+    self.enqueue()
+    self.collect()
+
   def finish(self) -> np.ndarray:
+    self.collect()
     result, self._result = self._result, None
     if result is None:
       raise RuntimeError("no current V2 standby result")
@@ -550,14 +565,26 @@ class GpuOnLan(Connection):
     begin = time.monotonic()
     asked = self._ask(new_img, desire, traffic_convention, action_t)  # first: the server works while the GPU here does
     waits = asked and (self.driving or self._in_time >= HISTORY_FRAMES)
-    if asked:
-      self._wait_until_under_way(begin + SEND_S if waits else begin)
-    sent = time.monotonic()
-    self.own.start(new_img=new_img, desire=desire, traffic_convention=traffic_convention, action_t=action_t)
-    started, left = time.monotonic(), self._unconfirmed() if asked else 0
-    self._since_desire = 0 if np.any(desire) else self._since_desire + 1
-    # if nobody waits for it here, _ask() takes the answer with the next frame
-    big = self._answer(LATE_S if self.driving else KEEP_UP_S) if waits else None
+    native = self.own if isinstance(self.own, NativeV2Standby) else None
+    if native is not None:
+      # Submit before waiting for TCP progress. A partial request can finish
+      # and the reply can be decoded while QCOM is executing this same frame.
+      sent = time.monotonic()
+      native.enqueue()
+    try:
+      if asked and (native is None or not waits):
+        self._wait_until_under_way(begin + SEND_S if waits else begin)
+      if native is None:
+        sent = time.monotonic()
+        self.own.start(new_img=new_img, desire=desire, traffic_convention=traffic_convention, action_t=action_t)
+      started, left = time.monotonic(), self._unconfirmed() if asked else 0
+      self._since_desire = 0 if np.any(desire) else self._since_desire + 1
+      # If nobody waits here, _ask() takes the answer with the next frame.
+      big = self._answer(LATE_S if self.driving else KEEP_UP_S) if waits else None
+    finally:
+      # This also drains a submission on timeout, invalid reply or disconnect.
+      if native is not None:
+        native.collect()
     if big is not None and (self.driving or self._is_fit()):
       self._fit_at = time.monotonic()
     outputs = big
@@ -585,8 +612,11 @@ class GpuOnLan(Connection):
     self._frames += 1
     if self._frames % LOG_FRAMES == 0:
       mean, longest = self._took.mean(axis=0).round(1).tolist(), self._took.max(axis=0).round(1).tolist()
-      cloudlog.info("gpu on lan: ms until a frame is under way, to start the on-device model, and until the answer, and kB that were left to " +
-                    f"send in between: {mean}, at most {longest}")
+      if isinstance(self.own, NativeV2Standby):
+        cloudlog.info(f"gpu on lan: V2 initial send, GPU submit, receive + readback (ms), queued kB: {mean}, at most {longest}")
+      else:
+        cloudlog.info("gpu on lan: ms until a frame is under way, to start the on-device model, and until the answer, and kB that were left to " +
+                      f"send in between: {mean}, at most {longest}")
 
   def _ask(self, *inputs: np.ndarray) -> bool:
     """Whether the server works on this frame. While it owes the answer to an earlier one it doesn't get it."""
@@ -609,27 +639,35 @@ class GpuOnLan(Connection):
     try:
       outputs = self.outputs(asked_at + after)
       self._asked_at = None
-      # A nonblocking poll can succeed after the deadline. Include decoding,
-      # and never use that late answer or wait for it again on the next frame.
-      elapsed = time.monotonic() - asked_at
-      if elapsed >= TIMEOUT_S or (after and elapsed > after):
-        raise TimeoutError("model answer missed its deadline")
-      self._in_time += 1
-      if self.driving:
-        self._pace += (elapsed - self._pace) / KEEP_UP_FRAMES
-        if self._pace > KEEP_UP_S:
-          self._late("too slow for the camera")
-      return outputs
     except TimeoutError as e:
-      if self.driving or after == 0.:
-        self._late("late")
-      else:  # it is too slow to drive, but may still be there before the next frame: look again in a second
-        self._in_time = HISTORY_FRAMES - KEEP_UP_FRAMES
-      if self.failed is None and time.monotonic() - asked_at >= TIMEOUT_S:
-        self._fail(e)
+      self._missed_deadline(asked_at, after, e)
+      return None
     except Exception as e:
       self._fail(e)
-    return None
+      return None
+
+    # Read back and validate the local frame before crediting a timely reply.
+    # The original clock includes BOTH operations even when they overlap.
+    if after and isinstance(self.own, NativeV2Standby):
+      self.own.collect()
+    elapsed = time.monotonic() - asked_at
+    if elapsed >= TIMEOUT_S or (after and elapsed > after):
+      self._missed_deadline(asked_at, after, TimeoutError("model answer missed its deadline"))
+      return None
+    self._in_time += 1
+    if self.driving:
+      self._pace += (elapsed - self._pace) / KEEP_UP_FRAMES
+      if self._pace > KEEP_UP_S:
+        self._late("too slow for the camera")
+    return outputs
+
+  def _missed_deadline(self, asked_at: float, after: float, error: TimeoutError) -> None:
+    if self.driving or after == 0.:
+      self._late("late")
+    else:
+      self._in_time = HISTORY_FRAMES - KEEP_UP_FRAMES
+    if self.failed is None and time.monotonic() - asked_at >= TIMEOUT_S:
+      self._fail(error)
 
   def _late(self, what: str) -> None:
     self._in_time = -1  # this answer doesn't count either

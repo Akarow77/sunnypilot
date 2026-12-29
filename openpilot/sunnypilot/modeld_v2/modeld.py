@@ -39,7 +39,7 @@ from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value
-from openpilot.selfdrive.modeld.gpu_on_lan import GpuOnLan
+from openpilot.selfdrive.modeld.gpu_on_lan import GpuOnLan, NativeV2Standby
 from openpilot.selfdrive.modeld.modeld import ChestnutGpuState
 
 from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
@@ -291,6 +291,37 @@ class ModelState(ModelStateBase):
     return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature), desiredAcceleration=float(desired_accel), shouldStop=bool(stop))
 
 
+def prepare_native_lan(model: ModelState, client: GpuOnLan) -> bool:
+  """Start the server's existing standby warmup while preparing both local paths."""
+  adapter = model.adapter
+  # The readiness and metadata requests start Bamyanggang's own blank inference.
+  # Overlap it with the first QCOM submission, before there is a live request.
+  connected = client.connect(BIG_MODEL_TIMEOUT, v2_adapter=adapter)
+  try:
+    standby = NativeV2Standby(adapter)
+    adapter.prepare_lan_warp()
+    frames, _, _ = adapter.get_dummy_inputs()
+    adapter.copy_frames(frames)
+    for key in ('tfm', 'light_tfm'):
+      if key in adapter.numpy_inputs:
+        adapter.numpy_inputs[key][:] = np.eye(3, dtype=np.float32)
+    # Exercise the real split-frame warp and the fused local model. No dummy
+    # request goes to the server, and no prediction is parsed or published.
+    image = adapter.warp().numpy()
+    if image.shape != (2, 6, 128, 256) or image.dtype != np.uint8:
+      raise ValueError("invalid V2 warmup warp")
+    standby.start()
+    standby.finish()
+    return connected
+  except Exception:
+    cloudlog.exception("gpu on lan: native warmup failed, staying local")
+    return False
+  finally:
+    # Never resume on an adapter whose dummy history could not be cleared.
+    adapter.reset_warmup_buffers()
+    model.prev_desire[:] = 0
+
+
 def main(demo=False):
   cloudlog.warning("modeld init")
 
@@ -386,12 +417,8 @@ def main(demo=False):
     # loads like the chestnut: Big Model Loading until the server answers, the on-device model if it doesn't
     if model.adapter.is_native:
       gpu_on_lan = GpuOnLan(params.get("GpuOnLanHost") or "usb")  # default: laptop on the USB Ethernet link
-      try:
-        model.adapter.prepare_lan_warp()  # load before camera buffers are bound
-      except Exception:
-        cloudlog.exception("gpu on lan: warp failed to load")
-        gpu_on_lan = None
-      if gpu_on_lan is not None and not gpu_on_lan.connect(BIG_MODEL_TIMEOUT, v2_adapter=model.adapter):
+      if not prepare_native_lan(model, gpu_on_lan):
+        gpu_on_lan.close()
         gpu_on_lan = None
     else:
       cloudlog.warning("gpu on lan: a legacy model warps inside its policy, there's no new_img to send")

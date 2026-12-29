@@ -133,6 +133,173 @@ class TestV2Standby(unittest.TestCase):
     assert all(not p["parameters"]["sequence_start"] for p in self.wire.requests[1:])
     self.params.put_bool.assert_not_called()
 
+  def test_receive_overlaps_gpu_and_validation_precedes_selection(self):
+    self.connect()
+    self.delay = .030
+    events = []
+    run, outputs = self.local.run, self.g.outputs
+
+    def submit():
+      events.append("submit")
+      ready = self.clock.now + .034
+      result = run()
+
+      def read():
+        events.append("read")
+        self.clock.now = max(ready, self.clock.now)
+        return result.numpy()
+
+      return SimpleNamespace(numpy=read)
+
+    def receive(deadline):
+      result = outputs(deadline)
+      events.append("received")
+      return result
+
+    with patch.object(self.local, "run", side_effect=submit), patch.object(self.g, "outputs", side_effect=receive):
+      begin = self.clock.now
+      self.frame()
+    assert events == ["submit", "received", "read"]
+    assert np.isclose(self.clock.now - begin - .05, .034)
+    assert self.g.driving and self.g._in_time == 1
+
+  def test_ready_reply_cannot_mask_late_local_result_on_reentry(self):
+    self.connect()
+    self.g.driving = False
+    self.g._fit_at = self.clock.now
+    self.g._in_time = lan.HISTORY_FRAMES + lan.KEEP_UP_FRAMES - 1
+    self.delay = .029
+    run = self.local.run
+
+    def submit():
+      result = run()
+      ready = self.clock.now + .041
+
+      def read():
+        self.clock.now = max(ready, self.clock.now)
+        return result.numpy()
+
+      return SimpleNamespace(numpy=read)
+
+    with patch.object(self.local, "run", side_effect=submit):
+      self.frame()
+    assert not self.g.driving and self.g._in_time == lan.HISTORY_FRAMES - lan.KEEP_UP_FRAMES
+    assert self.g._asked_at is None
+
+  def test_partial_body_is_sent_before_waiting_on_local_gpu(self):
+    self.connect()
+    send = self.wire.send
+    raw = bytearray()
+    run = self.local.run
+    order = []
+
+    def split(data):
+      if not raw:
+        raw.extend(data[:1024])
+        return 1024
+      if not order:
+        self.clock.sleep(self.wire.timeout)
+        raise TimeoutError("partial request")
+      order.append("rest")
+      send(bytes(raw) + bytes(data))
+      return len(data)
+
+    def submit():
+      order.append("submit")
+      result = run()
+
+      def read():
+        order.append("read")
+        return result.numpy()
+
+      return SimpleNamespace(numpy=read)
+
+    with patch.object(self.wire, "send", side_effect=split), patch.object(self.local, "run", side_effect=submit):
+      self.frame()
+    assert order == ["submit", "rest", "read"]
+    assert self.g.driving and len(self.wire.requests) == 1
+
+  def test_nonfinite_local_after_valid_response_does_not_credit_that_response(self):
+    self.connect()
+    self.frame()
+    old_history = self.local.input_queues["history"]
+    self.local.lat = np.nan
+    with self.assertRaisesRegex(RuntimeError, "invalid V2 standby"):
+      self.frame()
+    assert self.g._in_time == 1
+    assert self.local.input_queues["history"] is old_history
+    assert self.g._asked_at is None
+    assert isinstance(self.g.own, lan.NativeV2Standby)
+    with self.assertRaisesRegex(RuntimeError, "no current V2"):
+      self.g.own.finish()
+
+  def test_no_reuse_before_gpu_completion_and_no_duplicate_download(self):
+    standby = lan.NativeV2Standby(self.adapter)
+    read = Mock(return_value=self.local.outputs["outputs"])
+    with patch.object(self.local, "run", return_value=SimpleNamespace(numpy=read)):
+      standby.enqueue()
+      with self.assertRaisesRegex(RuntimeError, "previous frame"):
+        standby.enqueue()
+      standby.collect()
+      standby.finish()
+    read.assert_called_once()
+
+  def test_missing_local_submission_never_accepts_a_remote_prediction(self):
+    self.connect()
+    with patch.object(self.local, "run", return_value=None):
+      with self.assertRaisesRegex(RuntimeError, "no tensor"):
+        self.frame()
+    assert self.g._in_time == 0
+
+  def test_late_local_readback_cannot_promote_a_fast_server(self):
+    self.connect()
+    run = self.local.run
+
+    def submit():
+      result = run()
+
+      def read():
+        self.clock.sleep(.100)
+        return result.numpy()
+
+      return SimpleNamespace(numpy=read)
+
+    self.local.camera = 1
+    with patch.object(self.local, "run", side_effect=submit):
+      data, slices = self.g.infer_v2(np.zeros(8), np.array([1., 0.]), np.array([.3, .8]), clear_turn=False, turning=False)
+    assert not self.g.driving and self.g._in_time < 0
+    assert self.g._asked_at is None and slices is self.local.vision_output_slices
+    assert data[slices["lane_lines"].start] == 1 and self.local.runs == [1]
+
+  def test_v2_warmup_clears_recurrent_inputs_and_fake_cameras(self):
+    from openpilot.sunnypilot.modeld_v2.modeld import prepare_native_lan
+    model = Mock(adapter=self.local, prev_desire=np.ones(8, np.float32))
+    client = Mock()
+    client.connect.return_value = True
+    self.local.numpy_inputs.update(tfm=np.zeros((2, 3, 3), np.float32), light_tfm=np.zeros((1, 3, 3), np.float32))
+    frames = {"img": np.zeros(4, np.uint8), "big_img": np.zeros(4, np.uint8)}
+    reset = Mock()
+    with patch.object(self.local, "prepare_lan_warp", create=True), \
+         patch.object(self.local, "get_dummy_inputs", return_value=(frames, {}, {}), create=True), \
+         patch.object(self.local, "copy_frames", create=True) as copy, \
+         patch.object(self.local, "reset_warmup_buffers", reset, create=True):
+      copy.side_effect = lambda _: client.connect.assert_called_once()
+      assert prepare_native_lan(model, client)
+      client.request.assert_not_called()
+      copy.side_effect = None
+      copy.assert_called_once_with(frames)
+      assert self.local.runs == [0] and self.local.warps == [0]
+      assert not model.prev_desire.any() and not self.wire.requests
+      np.testing.assert_array_equal(self.local.numpy_inputs["light_tfm"][0], np.eye(3))
+      reset.assert_called_once()
+      reset.reset_mock()
+      with patch.object(self.local, "warp", side_effect=RuntimeError("warmup fault")):
+        assert not prepare_native_lan(model, client)
+        reset.assert_called_once()
+      reset.side_effect = RuntimeError("reset fault")
+      with self.assertRaisesRegex(RuntimeError, "reset fault"):
+        prepare_native_lan(model, client)
+
   def test_late_frame_uses_current_local_output_and_fades_only_lateral(self):
     self.connect()
     self.lat, self.long = .2, -.1
