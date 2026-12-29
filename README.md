@@ -1,5 +1,13 @@
 ![](https://user-images.githubusercontent.com/47793918/233812617-beab2e71-57b9-479e-8bff-c3931347ca40.png)
 
+## Akarow77's custom build · `bamyanggang-lan`
+
+This personal branch tracks [sunnypilot master](https://github.com/sunnypilot/sunnypilot/tree/master) and adds three features.
+
+- **Low-voltage shutdown** lets you set the offroad battery voltage threshold, based on [sunnypilot PR #1741](https://github.com/sunnypilot/sunnypilot/pull/1741).
+- **Custom comma 3X UI** adds Classic, Compact and Split layouts, a model confidence gauge and a comma four–style driver monitoring icon.
+- **[Bamyanggang (밤양갱)](https://github.com/1klabs/bamyanggang)** runs the big model on a Mac over LAN and keeps a local model ready on the device.
+
 ## 🌞 What is sunnypilot?
 [sunnypilot](https://github.com/sunnyhaibin/sunnypilot) is a fork of comma.ai's openpilot, an open source driver assistance system. sunnypilot offers the user a unique driving experience for over 300+ supported car makes and models with modified behaviors of driving assist engagements. sunnypilot complies with comma.ai's safety rules as accurately as possible.
 
