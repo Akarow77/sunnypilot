@@ -5,6 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
+import inspect
 import bisect
 import builtins
 import contextlib
@@ -19,11 +20,14 @@ import mmap
 import os
 import pickle
 import struct
+import sys
+from typing import Any
 
 MAGIC = b"SPTGPLN1"
 ALIGNMENT = 256
 METADATA_TYPES = ("slice", "tuple", "list", "dict", "set", "frozenset", "complex")
 RUNTIME_ENVIRONMENT = ("GMMU", "AMD_AQL", "AMD_DISABLE_SDMA", "GRAPH_ONE_KERNEL")
+MAP_NORESERVE = 0x4000  # not in python 3.12's mmap; without it the kernel charges a private writable map up front and, with no swap, refuses a big model
 
 
 def _patch_system_flock_acquire():
@@ -102,7 +106,8 @@ def write_bundle(path: str, parts: dict, extras: dict | None = None):
 
 def read_parts(path: str) -> tuple[dict, dict]:
   with open(path, "rb") as file:
-    data = memoryview(mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_COPY))
+    flags = mmap.MAP_PRIVATE | (MAP_NORESERVE if sys.platform == "linux" else 0)
+    data = memoryview(mmap.mmap(file.fileno(), 0, flags=flags, prot=mmap.PROT_READ | mmap.PROT_WRITE))
   if bytes(data[:len(MAGIC)]) != MAGIC:
     raise ValueError(f"{path} is not a plain tinygrad model, recompile it with compile_modeld.py")
   start = len(MAGIC) + 8 + struct.unpack_from("<Q", data, len(MAGIC))[0]
@@ -270,15 +275,47 @@ def _program_uop(call: dict, lib: bytes):
                                UOp(Ops.SOURCE, arg=""), UOp(Ops.BINARY, arg=lib)), arg=info)
 
 
+def captured_parts(jit) -> tuple[Any, tuple, list]:
+  if hasattr(captured := jit.captured, "_linear"):
+    return captured._linear, getattr(captured, "_externs", ()), list(captured.expected_names)
+  linear, expected, held, _ = captured.src
+  return linear, held.src, list(expected.arg)
+
+
+def replace_captured_linear(jit, linear) -> None:
+  if hasattr(jit.captured, "_linear"):
+    jit.captured._linear = linear
+  else:
+    jit.captured = jit.captured.replace(src=(linear, *jit.captured.src[1:]))
+
+
+def _input_tensors(kwargs: dict) -> list:  # in _prepare_jit_inputs' order
+  from tinygrad import Tensor
+  tensors = [t for _, t in sorted(kwargs.items()) if t.__class__ is Tensor]
+  for value in kwargs.values():
+    tensors += [t for t in (value.values() if isinstance(value, dict) else value if isinstance(value, (tuple, list)) else ())
+                if t.__class__ is Tensor and not any(t is y for y in tensors)]
+  return tensors
+
+
 class _Jit:
   def __init__(self, captured, input_names: list, buffers: list):
     self.captured, self.input_names, self.buffers = captured, input_names, buffers
 
   def __call__(self, *args, **kwargs):
     import tinygrad.engine.jit as jit
-    input_uops, var_vals, names, _ = jit._prepare_jit_inputs(args, kwargs)
+    from tinygrad.uop.ops import Ops
+    # same names, no variables: the binding is the tensors' own uops, without _prepare_jit_inputs' graph rewrites
+    if not args and self.__dict__.get("_names") == sorted(kwargs):
+      tensors = _input_tensors(kwargs)
+      if all(t.uop.is_realized for t in tensors):
+        return self.captured([t.uop.src[0] if t.uop.op is Ops.UNSHARD else t.uop for t in tensors], {})
+    input_uops, var_vals, expected, *_ = jit._prepare_jit_inputs(args, kwargs)
+    names = expected if isinstance(expected, list) else list(expected.arg)
     if names != self.input_names:
       raise ValueError(f"expected inputs {self.input_names}, got {names}")
+    if not args and not var_vals:
+      self._names = sorted(kwargs)
     return self.captured(input_uops, var_vals)
 
 
@@ -311,15 +348,23 @@ class PlainJit(_Jit):
         calls.append(_program_uop(call, bytes(blob[slice(*call["lib"])])).call(*arguments))
       else:
         calls.append(arguments[0].store_call(arguments[1]))
-    # stand-ins for JIT inputs: copy staging to GPU is decided from the input buffers, the real ones bind per call
+    # allocate gpu buffers
     stand_ins = {slot: UOp.from_buffer(Buffer(_device(spec["device"], device_map), spec["numel"] * _dtype(spec["dtype"]).itemsize).ensure_allocated(),
                                        _dtype(spec["dtype"])) for slot, spec in inputs.items()}
     input_uops = tuple(stand_ins.get(slot, next(iter(stand_ins.values()), None)) for slot in range(max(stand_ins, default=-1) + 1))
-    linear = jit.compile_linear(UOp(Ops.LINEAR, src=tuple(calls)), beam=0, input_uops=input_uops, cache=False)
+    takes_inputs = "input_uops" in inspect.signature(jit.compile_linear).parameters
+    compile_kwargs: dict[str, Any] = {"input_uops": input_uops} if takes_inputs else {}
+    linear = jit.compile_linear(UOp(Ops.LINEAR, src=tuple(calls)), beam=0, cache=False, **compile_kwargs)
 
     returned = [Tensor(argument(t)).reshape(tuple(t["shape"])) for t in header["returns"]["tensors"]]
     ret = {"NoneType": None, "Tensor": returned[0] if returned else None, "tuple": tuple(returned), "list": returned}[header["returns"]["kind"]]
-    super().__init__(jit.CapturedJit(ret, linear, header["input_names"], []), header["input_names"], buffers)
+    if hasattr(jit, "CapturedJit"):
+      captured_args: tuple[Any, ...] = (ret, linear, header["input_names"], []) if takes_inputs else (ret, linear, (), header["input_names"], [], {})
+      captured = jit.CapturedJit(*captured_args)
+    else:
+      expected = UOp.sink(arg=tuple(header["input_names"]))
+      captured = jit._TinyJit(None, UOp.sink(linear, expected, UOp.sink(), jit._ret_to_uop(ret), arg=())).run
+    super().__init__(captured, header["input_names"], buffers)
 
     if not verify or not (check := header.get("check")):
       return

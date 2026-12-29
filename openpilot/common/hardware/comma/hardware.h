@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cassert>
-#include <fstream>
 #include <map>
 #include <string>
 #include <algorithm>  // for std::clamp
@@ -21,6 +20,7 @@ public:
 
   static cereal::InitData::DeviceType get_device_type() {
     static const std::map<std::string, cereal::InitData::DeviceType> device_map = {
+      {"tici", cereal::InitData::DeviceType::TICI},
       {"tizi", cereal::InitData::DeviceType::TIZI},
       {"mici", cereal::InitData::DeviceType::MICI}
     };
@@ -29,27 +29,9 @@ public:
     return it->second;
   }
 
-  static std::string get_serial() {
-    static std::string serial("");
-    if (serial.empty()) {
-      std::ifstream stream("/proc/cmdline");
-      std::string cmdline;
-      std::getline(stream, cmdline);
-
-      auto start = cmdline.find("serialno=");
-      if (start == std::string::npos) {
-        serial = "cccccc";
-      } else {
-        auto end = cmdline.find(" ", start + 9);
-        serial = cmdline.substr(start + 9, end - start - 9);
-      }
-    }
-    return serial;
-  }
-
   static void set_ir_power(int percent) {
     auto device = get_device_type();
-    if (device == cereal::InitData::DeviceType::TIZI) {
+    if (device == cereal::InitData::DeviceType::TICI || device == cereal::InitData::DeviceType::TIZI) {
       return;
     }
 

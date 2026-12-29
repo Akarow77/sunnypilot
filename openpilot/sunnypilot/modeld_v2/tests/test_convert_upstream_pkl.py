@@ -90,7 +90,7 @@ class TestConvertUpstreamPkl(OpenpilotTestCase):
     kwargs = self.inputs(2)
     frame, _ = capture_frame(jit, kwargs, "output_buffers")
     header, blob = convert(jit, kwargs, frame, Device[Device.DEFAULT].renderer.target)
-    kernels = jit.captured._linear.src[0].without_after.arg.aux.kernels
+    kernels = convert_upstream_pkl.submit_kernels(jit)
     assert [call["name"] for call in header["calls"]] == [re.sub(r"\x1b\[[0-9;]*m", "", kernel[1]) for kernel in kernels]
     assert all(re.fullmatch(r"\w+", call["name"]) for call in header["calls"]), "kernel names: failure point 1"
     assert [(tuple(call["outs"]), tuple(call["ins"])) for call in header["calls"]] == [tuple(kernel[6]) for kernel in kernels], "outs/ins: failure point 1"
@@ -105,17 +105,20 @@ class TestConvertUpstreamPkl(OpenpilotTestCase):
     self.assert_matches_eager(plain, 3)
     self.assert_matches_eager(plain, 4)
 
-  def test_pickle_round_trip_through_main(self):
-    from examples.openpilot.helpers import dump_pickle, load_pickle
-    from tinygrad.engine.realize import lower_and_compile
-    pkl, out = os.path.join(self.tmp.name, "tiny_tinygrad.pkl"), os.path.join(self.tmp.name, "tiny_plain.pkl")
-    dump_pickle({"run": self.jit(), "input_specs": self.input_specs, "output_specs": self.output_specs, "metadata": {"name": "tiny"}}, pkl)
+  def test_saved_jit_round_trip_through_main(self):
+    from examples.openpilot import helpers
+    saved, out = os.path.join(self.tmp.name, "tiny_tinygrad"), os.path.join(self.tmp.name, "tiny_plain.pkl")
+    specs = {"input_specs": self.input_specs, "output_specs": self.output_specs, "metadata": {"name": "tiny"}}
+    if hasattr(helpers, "save_artifact"):
+      helpers.save_artifact(saved, self.jit(), **specs)
+    else:
+      helpers.dump_pickle({"run": self.jit()} | specs, saved)
 
-    artifact = load_pickle(pkl, out_of_band=True)
-    artifact["run"].captured._linear = lower_and_compile(artifact["run"].captured._linear)
+    artifact = convert_upstream_pkl.load_artifact(saved)
+    convert_upstream_pkl.retarget(artifact["run"])
     self.assert_matches_eager(PlainJit(*self.convert(artifact["run"])), 5)
 
-    with mock.patch.object(sys, "argv", ["convert_upstream_pkl", pkl, out]):
+    with mock.patch.object(sys, "argv", ["convert_upstream_pkl", saved, out]):
       convert_upstream_pkl.main()
     bundle = load_model(out, cache=False, verify=True)
     assert bundle["metadata"] == {"name": "tiny"} and bundle["input_specs"] == self.input_specs and bundle["output_specs"] == self.output_specs
