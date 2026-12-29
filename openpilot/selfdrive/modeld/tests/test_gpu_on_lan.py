@@ -15,16 +15,18 @@ from openpilot.selfdrive.modeld.gpu_on_lan import parse_host, encode_infer_reque
 
 class TestGpuOnLan(OpenpilotTestCase):
   def test_model_dispatch_preserves_local_copy_and_remote_slices(self):
+    from tinygrad import Tensor
     from openpilot.selfdrive.modeld.modeld import ModelState
 
     model = object.__new__(ModelState)
-    model.vision_input_names = ['img', 'big_img']
+    model.vision_input_names = ('img', 'big_img')
     model.frame_copy_size = 12
     model.frames = np.zeros((2, 12), dtype=np.uint8)
     model.npy = {name: np.zeros(shape, dtype=np.float32) for name, shape in
                  {'tfm': (2, 3, 3), 'desire': (8,), 'traffic_convention': (2,), 'action_t': (2,)}.items()}
     model.prev_desire = np.zeros(8, dtype=np.float32)
-    current, following = object(), object()
+    current = Tensor(np.zeros(1, np.float32), device="NPY")
+    following = Tensor(np.ones(1, np.float32), device="NPY")
     model.state_pairs = {'state': 'next_state'}
     model.input_queues, model.warp_inputs, model.outputs = {'state': current}, {}, {'next_state': following}
     model.chestnut = False
@@ -36,7 +38,7 @@ class TestGpuOnLan(OpenpilotTestCase):
     model.run_model = Mock(side_effect=lambda **_: events.append('model'))
     model.copy_outputs = Mock(side_effect=lambda: events.append('copy_outputs') or
                               SimpleNamespace(numpy=lambda: np.array([[1., 2.]], dtype=np.float32)))
-    model.parser = SimpleNamespace(parse_outputs=lambda outputs: outputs)
+    model.parser = Mock(parse_outputs=lambda outputs: outputs)
     frames = {key: np.arange(12, dtype=np.uint8) for key in model.vision_input_names}
     transforms = dict.fromkeys(frames, np.eye(3, dtype=np.float32))
     inputs = {'desire_pulse': np.zeros(8), 'traffic_convention': np.array([1., 0.]), 'action_t': np.array([0.2, 0.3])}
@@ -70,25 +72,25 @@ class TestGpuOnLan(OpenpilotTestCase):
 
   def test_server_model(self):
     from openpilot.selfdrive.modeld.gpu_on_lan import server_model
-    reply = [200, b'{"parameters": {"model_name": "Springbock Model", "output_slices": "{}"}}']
+    reply = SimpleNamespace(status=200, data=b'{"parameters": {"model_name": "Springbock Model", "output_slices": "{}"}}')
 
     class Handler(http.server.BaseHTTPRequestHandler):
       def do_GET(self):
         assert self.path == "/v2/models/driving_policy"
-        self.send_response(reply[0])
+        self.send_response(reply.status)
         self.end_headers()
-        self.wfile.write(reply[1])
+        self.wfile.write(reply.data)
 
-      def log_message(self, *_):
+      def log_message(self, *_args, **_kwargs):
         pass
 
     server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     target = f"127.0.0.1:{server.server_port}"
     assert server_model(target) == "Springbock Model"
-    reply[1] = b'{"parameters": {}}'
+    reply.data = b'{"parameters": {}}'
     assert server_model(target) == ""  # it answers, without a name
-    for reply[0], reply[1] in ((503, b'{"parameters": {"model_name": "x"}}'), (200, b"not json"), (200, b"[]")):
+    for reply.status, reply.data in ((503, b'{"parameters": {"model_name": "x"}}'), (200, b"not json"), (200, b"[]")):
       assert server_model(target) is None
     server.shutdown()
     server.server_close()
@@ -211,10 +213,13 @@ def lan(monkeypatch):
   active = []
   monkeypatch.setattr(gpu_on_lan, "Params", lambda: SimpleNamespace(put_bool=lambda k, v: active.append((k, v))))
 
+  class Client(gpu_on_lan.GpuOnLan):
+    active: list
+
   connections = []
 
   def start(server):
-    lan = gpu_on_lan.GpuOnLan(server.target)
+    lan = Client(server.target)
     connections.append((server, lan))
     assert lan.connect(1.) and lan.model_name == "Big"
     lan.active = active
@@ -361,7 +366,7 @@ class TestFailSafe(OpenpilotTestCase):
       if what == "closed":
         server.behave = lambda n, send, server=server: send(0) if n < 5 else server.conn.shutdown(socket.SHUT_RDWR)
       elif what == "other frame":
-        server.answer_id = lambda i: i if int(i) < 5 else str(int(i) - 1)
+        server.answer_id = lambda request_id: request_id if int(request_id) < 5 else str(int(request_id) - 1)
       else:  # the server leaves them out if they aren't finite
         bad = [] if what == "no outputs" else [0., np.nan]
         server.outputs = lambda n, bad=bad: np.array([n, 1.] if n < 5 else bad, np.float32)

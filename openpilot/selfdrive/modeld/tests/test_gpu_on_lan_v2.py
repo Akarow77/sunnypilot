@@ -2,12 +2,16 @@
 import json
 import unittest
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 from unittest.mock import Mock, patch
 
 import numpy as np
 
 from openpilot.selfdrive.modeld import gpu_on_lan as lan
 from openpilot.selfdrive.modeld.tests.test_gpu_on_lan_drives import Clock, Link, reply
+
+if TYPE_CHECKING:
+  from openpilot.sunnypilot.modeld_v2.model_adapters import NativeTinygradAdapter
 
 LAYOUT = {"lane_lines": (0, 528), "lane_lines_prob": (528, 536), "road_edges": (536, 800), "meta": (800, 855),
           "desire_pred": (855, 887), "pose": (887, 899), "wide_from_device_euler": (899, 905), "road_transform": (905, 917),
@@ -33,8 +37,8 @@ class Adapter:
     self.camera = 0
     self.numpy_inputs = {}
     self.state_pairs = {"history": "next_history"}
-    self.input_queues = {"history": np.zeros(1, np.int64)}
-    self.outputs = {"outputs": np.zeros((1, 2580), np.float32), "next_history": np.zeros(1, np.int64)}
+    self.input_queues: dict[str, np.ndarray] = {"history": np.zeros(1, np.int64)}
+    self.outputs: dict[str, np.ndarray] = {"outputs": np.zeros((1, 2580), np.float32), "next_history": np.zeros(1, np.int64)}
     self.runs, self.warps = [], []
     self.lat, self.long = 0., 0.
     self.frame = np.zeros(SHAPES["new_img"], np.uint8)
@@ -82,6 +86,7 @@ class Wire(Link):
 class TestV2Standby(unittest.TestCase):
   def setUp(self):
     self.local, self.info = Adapter(), metadata()
+    self.adapter = cast("NativeTinygradAdapter", self.local)
     self.clock, self.params = Clock(), Mock()
     self.wire = Wire(self)
     self.http = Mock(sock=self.wire)
@@ -97,8 +102,8 @@ class TestV2Standby(unittest.TestCase):
     self.http.getresponse.side_effect = [Mock(status=200), Mock(status=200, read=lambda: json.dumps(self.info).encode())]
     self.g = lan.GpuOnLan("127.0.0.1")
     self.g._unconfirmed = lambda: 0
-    self.g._wait_until_under_way = lambda _: None
-    assert self.g.connect(0., v2_adapter=self.local) is ok
+    self.g._wait_until_under_way = lambda deadline: None
+    assert self.g.connect(0., v2_adapter=self.adapter) is ok
     if not ok:
       assert self.g._sock is None and self.g.own is None
 
@@ -171,7 +176,7 @@ class TestV2Standby(unittest.TestCase):
       self.frame()
     assert self.local.warps == [1, 2] and len(self.wire.requests) == 2
     self.params.put_bool.assert_called_once_with("GpuOnLanActive", False)
-    assert not self.g.connect(0., v2_adapter=self.local)
+    assert not self.g.connect(0., v2_adapter=self.adapter)
 
   def test_silent_peer_never_blocks_for_three_seconds(self):
     self.connect()
@@ -202,7 +207,7 @@ class TestV2Standby(unittest.TestCase):
     self.params.put_bool.assert_called_once_with("GpuOnLanActive", False)
 
   def test_local_bad_tensor_restores_previous_queue_and_is_not_reused(self):
-    standby = lan.NativeV2Standby(self.local)
+    standby = lan.NativeV2Standby(self.adapter)
     self.local.camera = 1
     standby.start()
     current = self.local.input_queues["history"]
