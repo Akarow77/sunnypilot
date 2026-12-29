@@ -67,6 +67,9 @@ class Link:
     self.drive, self.clock = drive, drive.clock
     self.timeout, self.arriving, self.got = 0., [], []
 
+  def close(self):
+    self.arriving.clear()
+
   def settimeout(self, timeout):
     self.timeout = timeout
 

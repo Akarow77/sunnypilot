@@ -391,7 +391,7 @@ def main(demo=False):
       except Exception:
         cloudlog.exception("gpu on lan: warp failed to load")
         gpu_on_lan = None
-      if gpu_on_lan is not None and not gpu_on_lan.connect(BIG_MODEL_TIMEOUT):
+      if gpu_on_lan is not None and not gpu_on_lan.connect(BIG_MODEL_TIMEOUT, v2_adapter=model.adapter):
         gpu_on_lan = None
     else:
       cloudlog.warning("gpu on lan: a legacy model warps inside its policy, there's no new_img to send")
@@ -533,6 +533,7 @@ def main(demo=False):
 
     mt1 = time.perf_counter()
     try:
+      lan_clear_turn = turn_clear_due  # use V2's decision for the remote queue, too
       if turn_clear_due:
         turn_clear_due = False
         # small model first: it takes over if the chestnut clear raises
@@ -543,17 +544,19 @@ def main(demo=False):
       gpu_on_lan_remote = None
       if gpu_on_lan is not None:
         action_t = np.array([lat_action_t, long_action_t], dtype=np.float32)  # the server model takes it, the local one may not
-        gpu_on_lan_remote = lambda m=model, g=gpu_on_lan, tc=traffic_convention, at=action_t: (g.infer(  # noqa: E731
-          m.adapter.warp().numpy(), m.numpy_inputs[m.desire_key], m.numpy_inputs.get('traffic_convention', tc),
-          m.numpy_inputs.get('action_t', at)), g.output_slices)
+        gpu_on_lan_remote = lambda m=model, g=gpu_on_lan, tc=traffic_convention, at=action_t, clear=lan_clear_turn: g.infer_v2(  # noqa: E731
+          m.numpy_inputs[m.desire_key], m.numpy_inputs.get('traffic_convention', tc), m.numpy_inputs.get('action_t', at),
+          clear_turn=clear, turning=DH.turn_frames > 0)
       model_output = model.run(bufs, transforms, inputs, chestnut_state.send if send_chestnut else None, gpu_on_lan_remote)
-      big_on_lan = gpu_on_lan_remote is not None
+      big_on_lan = gpu_on_lan is not None and gpu_on_lan.driving
     except Exception:
       big_on_lan = False
       if gpu_on_lan is not None:
         # like a chestnut failure: the on-device model drives for the rest of the drive (Big Model Failed)
         cloudlog.exception("gpu on lan failed, fall back to small")
-        params.put_bool("GpuOnLanActive", False)
+        gpu_on_lan.close()
+        if gpu_on_lan.failed is None:
+          params.put_bool("GpuOnLanActive", False)
         gpu_on_lan = None
         model_output = None
       else:
@@ -586,6 +589,8 @@ def main(demo=False):
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
                      frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, live_calib_seen, meta_constants)
       modelv2_send.modelV2.big = model.chestnut or big_on_lan
+      if gpu_on_lan is not None:
+        drivingdata_send.drivingModelData.big = big_on_lan
 
       desire_state = modelv2_send.modelV2.meta.desireState
       l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]

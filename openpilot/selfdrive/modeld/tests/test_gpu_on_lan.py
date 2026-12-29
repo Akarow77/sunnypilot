@@ -211,8 +211,11 @@ def lan(monkeypatch):
   active = []
   monkeypatch.setattr(gpu_on_lan, "Params", lambda: SimpleNamespace(put_bool=lambda k, v: active.append((k, v))))
 
+  connections = []
+
   def start(server):
     lan = gpu_on_lan.GpuOnLan(server.target)
+    connections.append((server, lan))
     assert lan.connect(1.) and lan.model_name == "Big"
     lan.active = active
 
@@ -231,7 +234,11 @@ def lan(monkeypatch):
           return n
       raise AssertionError("never")
     return lan, frame, until
-  return start
+  yield start
+  for server, client in connections:
+    server.reading.set()
+    client.close()
+    server.sock.close()
 
 
 class TestFailSafe(OpenpilotTestCase):
@@ -372,15 +379,12 @@ class TestFailSafe(OpenpilotTestCase):
     until("big")
     assert lan.failed is None and [n for n, _ in server.frames] == list(range(len(server.frames)))
 
-  def test_modeld_v2_waits_and_raises(self, lan, monkeypatch):
+  def test_modeld_v2_requires_native_standby(self, monkeypatch):
     from openpilot.selfdrive.modeld import gpu_on_lan
     monkeypatch.setattr(gpu_on_lan, "modeld_runs", lambda: False)
-    server = Server(lambda n, send: send(.15, first=10) if n < 3 else time.sleep(1))
-    lan = gpu_on_lan.GpuOnLan(server.target)
-    assert lan.connect(1.) and lan.own is None
+    client = gpu_on_lan.GpuOnLan("127.0.0.1")
+    assert not client.connect(0.)
+    assert client.own is None and client._sock is None
     inputs = np.zeros((2, 6, 4, 8), np.uint8), np.zeros((1, 8)), np.zeros((1, 2)), np.zeros((1, 2))
-    assert [lan.infer(*inputs)[0] for _ in range(3)] == [0., 1., 2.] and lan.output_slices == {"action": slice(0, 2)}
-    with self.assertRaises(TimeoutError):
-      lan.infer(*inputs)
-    server.sock.close()
-    assert not gpu_on_lan.GpuOnLan(server.target).connect(0.)
+    with self.assertRaisesRegex(RuntimeError, "missing local standby"):
+      client.infer(*inputs)

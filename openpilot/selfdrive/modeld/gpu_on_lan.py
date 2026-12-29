@@ -9,13 +9,13 @@ sequence state.
 
 It works like the chestnut: it connects while modeld starts (Big Model Loading), then the big model
 drives. After an error or 3 s without an answer the on-device model drives for the rest of the drive
-(Big Model Failed). With modeld it runs alongside until then, and fills in while answers are late (GpuOnLan).
-With modeld_v2 it doesn't.
+(Big Model Failed). With either runner a local model processes every frame and fills in for late answers.
 """
 import base64
 import contextlib
 import fcntl
 import http.client
+import itertools
 import json
 import math
 import pickle
@@ -25,7 +25,7 @@ import struct
 import sys
 import time
 from collections.abc import Callable
-from typing import TypeVar, cast
+from typing import TYPE_CHECKING, TypeVar, cast
 
 import numpy as np
 
@@ -34,6 +34,9 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.hardware import usb_network
+
+if TYPE_CHECKING:
+  from openpilot.sunnypilot.modeld_v2.model_adapters import NativeTinygradAdapter
 
 T = TypeVar("T")
 
@@ -46,6 +49,7 @@ SEND_S = 0.01  # a frame is 393 kB: 3 ms on the cable
 UNDER_WAY = 128 << 10  # bytes: when the server has confirmed as many, the rest of a frame leaves without modeld's core. It is twice what the
                        # USB Ethernet adapter's driver takes at once
 LOG_FRAMES = 1200  # a minute
+MAX_REPLY_BYTES = 1 << 20  # one prediction is about 8 KiB. Bound incomplete HTTP headers and bodies, too.
 
 # the fail-safe
 LATE_S = 0.1  # the on-device model drives a frame whose answer takes longer: two camera frames. On real drives 2 of 109,000 did, but for one
@@ -96,11 +100,15 @@ def modeld_runs() -> bool:
   return get_active_model_runner() == custom.ModelManagerSP.Runner.stock
 
 
-def encode_infer_request(seq: int, sequence_id: int, start: bool, tensors: dict[str, np.ndarray]) -> tuple[bytes, int]:
+def encode_infer_request(seq: int, sequence_id: int, start: bool, tensors: dict[str, np.ndarray],
+                         clear_turn_desire: bool = False) -> tuple[bytes, int]:
   datatypes = {np.dtype(np.uint8): "UINT8", np.dtype(np.float32): "FP32"}
+  parameters = {"sequence_id": sequence_id, "sequence_start": start, "sequence_end": False}
+  if clear_turn_desire:
+    parameters["clear_turn_desire"] = True
   header = {
     "id": str(seq),
-    "parameters": {"sequence_id": sequence_id, "sequence_start": start, "sequence_end": False},
+    "parameters": parameters,
     "inputs": [{"name": k, "shape": list(v.shape), "datatype": datatypes[v.dtype],
                 "parameters": {"binary_data_size": v.nbytes}} for k, v in tensors.items()],
     "outputs": [{"name": "outputs", "parameters": {"binary_data": True}}],
@@ -110,9 +118,19 @@ def encode_infer_request(seq: int, sequence_id: int, start: bool, tensors: dict[
 
 
 def decode_infer_response(body: bytes, header_len: int) -> tuple[dict, np.ndarray]:
+  if not 0 < header_len < len(body):
+    raise ValueError("gpu on lan: invalid inference header length")
   header = json.loads(body[:header_len])
-  out = next(o for o in header["outputs"] if o["name"] == "outputs")
+  # Only one FP32 tensor was requested. Do not interpret bytes from a
+  # different layout, or a server-reported fault, as a driving prediction.
+  out, = header["outputs"]
+  if out["name"] != "outputs" or out.get("datatype", "FP32") != "FP32" or header.get("parameters", {}).get("non_finite", False) is not False:
+    raise ValueError("gpu on lan: invalid model response")
   size = out["parameters"]["binary_data_size"]
+  if type(size) is not int or size <= 0 or size % 4 or header_len + size != len(body):
+    raise ValueError("gpu on lan: invalid output length")
+  if "shape" in out and out["shape"] not in ([1, size // 4], [size // 4]):
+    raise ValueError("gpu on lan: invalid output shape")
   # a copy: the parser works in place, and frombuffer over bytes is read-only
   return header, np.frombuffer(body, dtype=np.float32, count=size // 4, offset=header_len).copy()
 
@@ -127,6 +145,9 @@ class Connection:
     self.model_name: str | None = None  # what the server says it runs, e.g. "Cinque Terre Model v2"
     self._input_shapes: dict[str, list[int]] = {}  # the server model's, from its metadata
     self._output_size = 0  # how many numbers it returns, from there as well. 0 if it doesn't say
+    self._model_info: dict = {}
+    self.server_clears_turns = False
+    self._clear_remote = False  # latched until a request actually goes into the send buffer
     self._history = 0  # frames that it has seen, as the server says with every answer
     self._sock: socket.socket | None = None
     self._to_send = memoryview(b"")  # of the request
@@ -142,10 +163,19 @@ class Connection:
         self._sock = self._connect()
         return True
       except Exception as e:
-        if time.monotonic() > deadline:
+        if time.monotonic() + CONNECT_RETRY_S >= deadline:
           cloudlog.exception(f"gpu on lan: no server at {'usb' if self.usb else self.host}:{self.port}: {e}")
           return False
         time.sleep(CONNECT_RETRY_S)
+
+  def close(self) -> None:
+    sock, self._sock = self._sock, None
+    self._received.clear()
+    self._to_send = memoryview(b"")
+    self._clear_remote = False
+    if sock is not None:
+      with contextlib.suppress(OSError):
+        sock.close()
 
   def request(self, new_img: np.ndarray, desire: np.ndarray, traffic_convention: np.ndarray, action_t: np.ndarray) -> None:
     """Sends it, or what the link takes of it in SEND_S. outputs() sends the rest."""
@@ -160,11 +190,12 @@ class Connection:
     for name, shape in self._input_shapes.items():
       if name in tensors:
         tensors[name] = tensors[name].reshape(shape)
-    body, header_len = encode_infer_request(self._seq, self._sequence_id, self._seq == 0, tensors)
+    body, header_len = encode_infer_request(self._seq, self._sequence_id, self._seq == 0, tensors, self._clear_remote and self.server_clears_turns)
     self._seq += 1
     head = (f"POST /v2/models/{MODEL_NAME}/infer HTTP/1.1\r\nHost: {self.host}:{self.port}\r\nContent-Type: application/octet-stream\r\n" +
             f"Inference-Header-Content-Length: {header_len}\r\nContent-Length: {len(body)}\r\n\r\n")
     self._to_send = memoryview(head.encode() + body)
+    self._clear_remote = False
     with contextlib.suppress(TimeoutError):
       self._send(time.monotonic() + SEND_S)
 
@@ -179,10 +210,12 @@ class Connection:
       raise ConnectionError(f"gpu on lan: the answer is for frame {header.get('id')}, not {self._seq - 1}")
     if len(outputs) == 0 or (self._output_size and len(outputs) != self._output_size):
       raise RuntimeError(f"gpu on lan: {len(outputs)} model outputs, not {self._output_size}")
+    if "action" in self.server_slices and outputs[self.server_slices["action"]].size < 2:
+      raise ValueError("gpu on lan: incomplete driving action")
     if not np.all(np.isfinite(outputs)):
       raise RuntimeError("gpu on lan: model output not finite")
     history = header.get("parameters", {}).get("history_frames", self._history)
-    if history < self._history:  # it starts over without a word, e.g. when others use it and it runs out of sequences
+    if type(history) is not int or history < self._history:  # the app may have evicted this sequence
       raise RuntimeError(f"gpu on lan: the server's model has lost its history: {history} frames after {self._history}")
     self._history = history
     return outputs
@@ -199,7 +232,10 @@ class Connection:
   def _send(self, deadline: float) -> None:
     assert self._sock is not None
     while self._to_send:
-      self._to_send = self._to_send[self._wait(lambda: cast(socket.socket, self._sock).send(self._to_send), deadline):]
+      sent = self._wait(lambda: cast(socket.socket, self._sock).send(self._to_send), deadline)
+      if sent == 0:
+        raise ConnectionError("the server closed the connection during a request")
+      self._to_send = self._to_send[sent:]
 
   def _unconfirmed(self) -> int:
     """Bytes of the request that the server hasn't confirmed to have, or 0 if the system can't tell."""
@@ -224,11 +260,16 @@ class Connection:
   def _read_response(self, deadline: float) -> tuple[int, dict[str, str], bytes]:
     buf = self._received
     while True:
+      if len(buf) > MAX_REPLY_BYTES:
+        raise ConnectionError("gpu on lan: oversized response")
       if (end := buf.find(b"\r\n\r\n")) >= 0:
         status, *lines = buf[:end].decode("latin-1").split("\r\n")
         headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in lines)}
         total = end + 4 + int(headers["content-length"])
-        if len(buf) >= total:
+        # Only one request can be in flight. Extra bytes cannot be for another requested frame.
+        if not end + 4 < total <= MAX_REPLY_BYTES or len(buf) > total:
+          raise ConnectionError("gpu on lan: unexpected response length")
+        if len(buf) == total:
           body = bytes(buf[end + 4:total])
           del buf[:total]
           return int(status.split()[1]), headers, body
@@ -249,21 +290,36 @@ class Connection:
 
   def _connect(self) -> socket.socket:
     conn = http.client.HTTPConnection(self._resolve(), self.port, timeout=TIMEOUT_S)
+    try:
+      return self._handshake(conn)
+    except Exception:
+      conn.close()
+      raise
+
+  def _handshake(self, conn: http.client.HTTPConnection) -> socket.socket:
     conn.request("GET", "/v2/health/ready")
     resp = conn.getresponse()
     resp.read()
     if resp.status != 200:
       raise ConnectionError(f"server not ready: {resp.status}")
     conn.request("GET", f"/v2/models/{MODEL_NAME}")
-    meta = json.loads(conn.getresponse().read())
+    desc = conn.getresponse()
+    if desc.status != 200:
+      raise ConnectionError(f"server model unavailable: {desc.status}")
+    meta = json.loads(desc.read())
     slices = json.loads(meta["parameters"]["output_slices"])
     self.server_slices = {k: slice(*v) for k, v in slices.items()}
     self.model_name = meta["parameters"].get("model_name")
+    self._model_info = meta
+    self.server_clears_turns = meta["parameters"].get("clear_turn_desire") is True
     self._input_shapes = {i["name"]: i["shape"] for i in meta.get("inputs", [])}
     shape = next((o["shape"] for o in meta.get("outputs", []) if o["name"] == "outputs"), [0])
     self._output_size = max(0, math.prod(shape))  # some servers have a -1 in it
+    if conn.sock is None:
+      raise ConnectionError("server closed the connection during setup")
     conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    cloudlog.warning(f"gpu on lan: connected to {self.host}:{self.port}, model {meta['parameters'].get('model_checkpoint')}")
+    cloudlog.warning(f"gpu on lan: connected to {self.host}:{self.port}, model {meta['parameters'].get('model_checkpoint')}, " +
+                     f"clear_turn_desire={self.server_clears_turns}")
     return conn.sock
 
 
@@ -316,10 +372,75 @@ class OnDeviceModel:
 
   def finish(self) -> np.ndarray:
     outputs = self._download().numpy()[0].copy()
+    if not np.isfinite(outputs).all():
+      raise RuntimeError("gpu on lan: standby model output not finite")
     self._running = False
     for name, next_name in self._states.items():
       self._inputs[name], self._outputs[next_name] = self._outputs[next_name], self._inputs[name]
     return outputs
+
+
+class NativeV2Standby:
+  """Use the current native V2 adapter. ModelState.run has already copied this frame and all host inputs."""
+  def __init__(self, adapter: "NativeTinygradAdapter"):
+    if not adapter.is_native or adapter.chestnut:
+      raise ValueError("LAN standby requires a native on-device V2 model")
+    self.adapter = adapter
+    self.output_slices: dict[str, slice] = adapter.vision_output_slices
+    self.size = int(math.prod(adapter.outputs["outputs"].shape))
+    self._result: np.ndarray | None = None
+    # Host-side feedback would otherwise be fed by the remote model. Native queues
+    # are private to the local adapter, including on frames the server wins.
+    if {"prev_feat", "prev_desired_curv"}.intersection(adapter.numpy_inputs):
+      raise ValueError("V2 model requires external recurrent inputs")
+    if tuple(adapter.input_specs["new_img"][0]) != (2, 6, 128, 256) or np.dtype(adapter.input_specs["new_img"][1]) != np.uint8:
+      raise ValueError("incompatible local V2 image input")
+    self.check_slices(self.output_slices, self.size)
+
+  @staticmethod
+  def check_slices(slices: dict[str, slice], size: int) -> None:
+    # The V2 parser consumes the means and log stds of both action values.
+    # Check the actual post-warp layout, not a model name or fixed offsets.
+    required = {"lane_lines": 528, "lane_lines_prob": 8, "road_edges": 264, "meta": 55, "desire_pred": 32, "pose": 12,
+                "wide_from_device_euler": 6, "road_transform": 12, "plan": 990, "lead_prob": 3, "desire_state": 8, "action": 4}
+    if not 0 < size <= MAX_REPLY_BYTES // 4 or not (required.keys() | {"lead"}) <= slices.keys():
+      raise ValueError("incomplete V2 model outputs")
+    spans = []
+    for name, part in slices.items():
+      if part.step not in (None, 1) or type(part.start) is not int or type(part.stop) is not int or not 0 <= part.start < part.stop <= size:
+        raise ValueError(f"bad V2 output bounds: {name}")
+      n = part.stop - part.start
+      if (name in required and required[name] != n) or (name == "lead" and n not in (102, 144)):
+        raise ValueError(f"bad V2 output width: {name}")
+      spans.append((part.start, part.stop))
+    spans.sort()
+    if any(end > start for (_, end), (start, _) in itertools.pairwise(spans)):
+      raise ValueError("overlapping V2 outputs")
+
+  def start(self, **_given: np.ndarray) -> None:
+    # The fused local graph still takes the original camera buffers, not the LAN
+    # image. Run once while the server works. Finish the download before handing
+    # buffers back to VisionIPC or allowing V2 to clear the next turn history.
+    self._result = None
+    raw = self.adapter.run()
+    try:
+      out = raw.numpy().flatten()
+      if out.size != self.size or out.dtype != np.float32 or not np.isfinite(out).all():
+        raise RuntimeError("invalid V2 standby output")
+      self._result = out
+    except Exception:
+      # NativeTinygradAdapter.run swaps the input/output queues after enqueue.
+      # Keep the last good history on a failed download or non-finite result.
+      for name, nxt in self.adapter.state_pairs.items():
+        inputs, outputs = self.adapter.input_queues, self.adapter.outputs
+        inputs[name], outputs[nxt] = outputs[nxt], inputs[name]
+      raise
+
+  def finish(self) -> np.ndarray:
+    result, self._result = self._result, None
+    if result is None:
+      raise RuntimeError("no current V2 standby result")
+    return result
 
 
 class GpuOnLan(Connection):
@@ -333,15 +454,13 @@ class GpuOnLan(Connection):
   a row were there by then, the big model drives from the first frame on for which both ask for about the same, but not within SETTLED_FRAMES
   after a lane change or turn began.
   If they never agree, the on-device model drives on, and only the log says so: GpuOnLanActive stays set while it fills in.
-  The big model has failed after SLOW_S or FILL_INS as well. modelV2.big stays set even then.
-
-  modeld_v2's on-device model is another one, which this doesn't have: there infer() waits, and raises when the big model has failed.
+  The big model has failed after SLOW_S or FILL_INS as well. V2 reports the actual source for each frame.
   """
   def __init__(self, target: str):
     super().__init__(target)
     self.driving = True  # the big model
     self.failed: Exception | None = None
-    self.own: OnDeviceModel | None = None
+    self.own: OnDeviceModel | NativeV2Standby | None = None
     self._params = Params()  # kept, because one that goes away waits until it has written to the disk
     self._asked_at: float | None = None  # for the frame that has no answer yet
     self._pace = 0.  # s, what the answers take on average while the big model drives
@@ -362,23 +481,71 @@ class GpuOnLan(Connection):
     """Of what infer() returned."""
     return self.server_slices if self.driving or self.own is None else self.own.output_slices
 
-  def connect(self, timeout: float) -> bool:
-    if not super().connect(timeout):
+  def connect(self, timeout: float, *, v2_adapter: "NativeTinygradAdapter | None" = None) -> bool:
+    if self.failed is not None or self._sock is not None:
       return False
-    if modeld_runs():
-      try:
+    try:
+      if v2_adapter is not None:
+        self.own = NativeV2Standby(v2_adapter)
+      elif not modeld_runs():
+        raise ValueError("V2 cannot use LAN without its local adapter")
+      if not super().connect(timeout):
+        self.own = None
+        return False
+      if v2_adapter is None:
         self.own = OnDeviceModel()
-      except Exception:
-        cloudlog.exception("gpu on lan: no on-device model to fall back on")
-        return False  # modeld has its own
+      else:
+        NativeV2Standby.check_slices(self.server_slices, self._output_size)
+        expected = {"new_img": (2, 6, 128, 256), "desire": (8,), "traffic_convention": (2,), "action_t": (2,)}
+        if self._input_shapes.keys() != expected.keys() or len(self._model_info["inputs"]) != len(expected):
+          raise ValueError("incompatible LAN input names")
+        for spec in self._model_info["inputs"]:
+          name = spec["name"]
+          shape = expected[name]
+          if spec["datatype"] != ("UINT8" if name == "new_img" else "FP32") or tuple(spec["shape"]) not in (shape, (1, *shape)):
+            raise ValueError(f"incompatible LAN input: {name}")
+        output, = self._model_info["outputs"]
+        if output["name"] != "outputs" or output["datatype"] != "FP32" or output["shape"] not in ([1, self._output_size], [self._output_size]):
+          raise ValueError("incompatible LAN output")
+    except Exception:
+      self.close()
+      self.own = None
+      cloudlog.exception("gpu on lan: incompatible model or unavailable standby, staying local")
+      return False
     return True
+
+  def infer_v2(self, desire: np.ndarray, traffic_convention: np.ndarray, action_t: np.ndarray, *,
+               clear_turn: bool, turning: bool) -> tuple[np.ndarray, dict[str, slice]]:
+    """The selected V2 tensor and its own layout. V2 still parses it and applies Blendful exactly once."""
+    if not isinstance(self.own, NativeV2Standby):
+      raise RuntimeError("V2 standby was not initialized")
+    if self.failed is None:
+      # V2 decides when the chosen output has finished a turn. A skipped request
+      # keeps that decision pending unless the driver has begun a new turn.
+      if clear_turn:
+        self._clear_remote = self.server_clears_turns
+      elif turning or desire.flat[1] or desire.flat[2]:
+        self._clear_remote = False
+      try:
+        image = self.own.adapter.warp().numpy()
+        if image.dtype != np.uint8 or image.shape != (2, 6, 128, 256):
+          raise ValueError("invalid V2 LAN warp")
+      except Exception as e:
+        self._fail(e)
+      else:
+        return self.infer(image, desire, traffic_convention, action_t), self.output_slices
+
+    # An unrecoverable LAN failure is terminal for this drive. Don't even run
+    # the extra warp. Keep the original handover fade on subsequent local frames.
+    self.own.start()
+    local = self.own.finish()
+    self._fade_out(local)
+    return local, self.own.output_slices
 
   def infer(self, new_img: np.ndarray, desire: np.ndarray, traffic_convention: np.ndarray, action_t: np.ndarray) -> np.ndarray:
     """The raw outputs of the model that drives this frame (slice with output_slices)."""
     if self.own is None:
-      deadline = time.monotonic() + TIMEOUT_S
-      self.request(new_img, desire, traffic_convention, action_t)
-      return self.outputs(deadline)
+      raise RuntimeError("gpu on lan: missing local standby")
 
     begin = time.monotonic()
     asked = self._ask(new_img, desire, traffic_convention, action_t)  # first: the server works while the GPU here does
@@ -442,9 +609,14 @@ class GpuOnLan(Connection):
     try:
       outputs = self.outputs(asked_at + after)
       self._asked_at = None
+      # A nonblocking poll can succeed after the deadline. Include decoding,
+      # and never use that late answer or wait for it again on the next frame.
+      elapsed = time.monotonic() - asked_at
+      if elapsed >= TIMEOUT_S or (after and elapsed > after):
+        raise TimeoutError("model answer missed its deadline")
       self._in_time += 1
       if self.driving:
-        self._pace += (time.monotonic() - asked_at - self._pace) / KEEP_UP_FRAMES
+        self._pace += (elapsed - self._pace) / KEEP_UP_FRAMES
         if self._pace > KEEP_UP_S:
           self._late("too slow for the camera")
       return outputs
@@ -453,7 +625,7 @@ class GpuOnLan(Connection):
         self._late("late")
       else:  # it is too slow to drive, but may still be there before the next frame: look again in a second
         self._in_time = HISTORY_FRAMES - KEEP_UP_FRAMES
-      if self.failed is None and time.monotonic() - asked_at > TIMEOUT_S:
+      if self.failed is None and time.monotonic() - asked_at >= TIMEOUT_S:
         self._fail(e)
     except Exception as e:
       self._fail(e)
@@ -471,9 +643,14 @@ class GpuOnLan(Connection):
       self._fail(TimeoutError(f"{what}, {FILL_INS} times in a row"))
 
   def _fail(self, error: Exception) -> None:
-    cloudlog.error(f"gpu on lan failed, fall back to small: {type(error).__name__}: {error}")
-    self.driving, self.failed = False, error
+    if self.failed is not None:
+      return
+    # Terminal until modeld starts another drive. Keep the current on-device
+    # history but retire the connection, including any partially sent frame.
+    self.driving, self.failed, self._asked_at = False, error.with_traceback(None), None
     self._params.put_bool("GpuOnLanActive", False)  # Big Model Failed
+    self.close()
+    cloudlog.error(f"gpu on lan failed, fall back to small: {type(error).__name__}: {error}")
 
   def _is_fit(self) -> bool:
     return self._in_time >= HISTORY_FRAMES + KEEP_UP_FRAMES
