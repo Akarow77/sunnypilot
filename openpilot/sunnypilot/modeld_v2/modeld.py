@@ -108,6 +108,7 @@ class ModelState(ModelStateBase):
     else:
       model_bundle = get_active_bundle(chestnut=chestnut)
     self.generation = model_bundle.generation if model_bundle is not None else None
+    self.bundle_name = getattr(model_bundle, "internalName", None)
     overrides = {override.key: override.value for override in model_bundle.overrides} if model_bundle else {}
 
     self.LAT_SMOOTH_SECONDS = float(overrides.get('lat', ".0"))
@@ -296,7 +297,7 @@ def prepare_native_lan(model: ModelState, client: GpuOnLan) -> bool:
   adapter = model.adapter
   # The readiness and metadata requests start Bamyanggang's own blank inference.
   # Overlap it with the first QCOM submission, before there is a live request.
-  connected = client.connect(BIG_MODEL_TIMEOUT, v2_adapter=adapter)
+  connected = client.connect(BIG_MODEL_TIMEOUT, v2_adapter=adapter, v2_model=model.bundle_name)
   try:
     standby = NativeV2Standby(adapter)
     adapter.prepare_lan_warp()

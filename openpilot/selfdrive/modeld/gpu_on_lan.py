@@ -152,6 +152,8 @@ class Connection:
     self._history = 0  # frames that it has seen, as the server says with every answer
     self._sock: socket.socket | None = None
     self._to_send = memoryview(b"")  # of the request
+    self._overlap_send = False
+    self._send_until = 0.  # absolute end of this request's initial send budget
     self._received = bytearray()  # of the response
     self._seq = 0
     self._sequence_id = random.getrandbits(63)
@@ -179,7 +181,7 @@ class Connection:
         sock.close()
 
   def request(self, new_img: np.ndarray, desire: np.ndarray, traffic_convention: np.ndarray, action_t: np.ndarray) -> None:
-    """Sends it, or what the link takes of it in SEND_S. outputs() sends the rest."""
+    """Start one request. C1.1 defers waiting for writable space until after the local GPU submission."""
     assert self._sock is not None and not self._to_send and not self._received
     tensors = {
       "new_img": new_img,
@@ -197,8 +199,12 @@ class Connection:
             f"Inference-Header-Content-Length: {header_len}\r\nContent-Length: {len(body)}\r\n\r\n")
     self._to_send = memoryview(head.encode() + body)
     self._clear_remote = False
+    self._send_until = time.monotonic() + SEND_S
     with contextlib.suppress(TimeoutError):
-      self._send(time.monotonic() + SEND_S)
+      if self._overlap_send:
+        self._send_once(0.)  # one nonblocking write, even if only part fits
+      else:
+        self._send(self._send_until)
 
   def outputs(self, deadline: float) -> np.ndarray:
     """The answer to the last request. Raises TimeoutError if it isn't there by then; it can be called again."""
@@ -230,13 +236,16 @@ class Connection:
     except BlockingIOError as e:
       raise TimeoutError("timed out") from e
 
+  def _send_once(self, deadline: float) -> None:
+    sent = self._wait(lambda: cast(socket.socket, self._sock).send(self._to_send), deadline)
+    if sent == 0:
+      raise ConnectionError("the server closed the connection during a request")
+    self._to_send = self._to_send[sent:]
+
   def _send(self, deadline: float) -> None:
     assert self._sock is not None
     while self._to_send:
-      sent = self._wait(lambda: cast(socket.socket, self._sock).send(self._to_send), deadline)
-      if sent == 0:
-        raise ConnectionError("the server closed the connection during a request")
-      self._to_send = self._to_send[sent:]
+      self._send_once(deadline)
 
   def _unconfirmed(self) -> int:
     """Bytes of the request that the server hasn't confirmed to have, or 0 if the system can't tell."""
@@ -496,9 +505,10 @@ class GpuOnLan(Connection):
     """Of what infer() returned."""
     return self.server_slices if self.driving or self.own is None else self.own.output_slices
 
-  def connect(self, timeout: float, *, v2_adapter: "NativeTinygradAdapter | None" = None) -> bool:
+  def connect(self, timeout: float, *, v2_adapter: "NativeTinygradAdapter | None" = None, v2_model: str | None = None) -> bool:
     if self.failed is not None or self._sock is not None:
       return False
+    self._overlap_send = v2_adapter is not None and v2_model == "C1.1"
     try:
       if v2_adapter is not None:
         self.own = NativeV2Standby(v2_adapter)
@@ -574,6 +584,16 @@ class GpuOnLan(Connection):
     try:
       if asked and (native is None or not waits):
         self._wait_until_under_way(begin + SEND_S if waits else begin)
+      if asked and not waits and self._overlap_send and self._to_send:
+        # While rebuilding history we don't call _answer on this frame. Give
+        # the tail the remainder of SEND_S now, while the local graph runs.
+        try:
+          self._send(self._send_until)
+        except TimeoutError:
+          pass  # the next poll continues the same request
+        except OSError as e:
+          self._fail(e)
+          asked = False
       if native is None:
         sent = time.monotonic()
         self.own.start(new_img=new_img, desire=desire, traffic_convention=traffic_convention, action_t=action_t)

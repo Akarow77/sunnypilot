@@ -98,12 +98,12 @@ class TestV2Standby(unittest.TestCase):
       p.start()
       self.addCleanup(p.stop)
 
-  def connect(self, ok=True):
+  def connect(self, ok=True, *, model="C1.1"):
     self.http.getresponse.side_effect = [Mock(status=200), Mock(status=200, read=lambda: json.dumps(self.info).encode())]
     self.g = lan.GpuOnLan("127.0.0.1")
     self.g._unconfirmed = lambda: 0
     self.g._wait_until_under_way = lambda deadline: None
-    assert self.g.connect(0., v2_adapter=self.adapter) is ok
+    assert self.g.connect(0., v2_adapter=self.adapter, v2_model=model) is ok
     if not ok:
       assert self.g._sock is None and self.g.own is None
 
@@ -195,11 +195,11 @@ class TestV2Standby(unittest.TestCase):
 
     def split(data):
       if not raw:
+        assert self.wire.timeout == 0.
         raw.extend(data[:1024])
         return 1024
       if not order:
-        self.clock.sleep(self.wire.timeout)
-        raise TimeoutError("partial request")
+        order.append("wait before submit")
       order.append("rest")
       send(bytes(raw) + bytes(data))
       return len(data)
@@ -218,6 +218,122 @@ class TestV2Standby(unittest.TestCase):
       self.frame()
     assert order == ["submit", "rest", "read"]
     assert self.g.driving and len(self.wire.requests) == 1
+
+  def test_c11_send_wait_overlaps_local_graph_on_reentry(self):
+    self.connect()
+    self.g.driving = False
+    self.g._fit_at = self.clock.now
+    self.g._in_time = lan.HISTORY_FRAMES + lan.KEEP_UP_FRAMES - 1
+    send, run = self.wire.send, self.local.run
+    self.delay = .023
+    first = []
+    submitted = []
+
+    def blocked(data):
+      if not first:
+        first.append(self.clock.now)
+        raise BlockingIOError
+      self.clock.sleep(.007)
+      return send(data)
+
+    def submit():
+      submitted.append(self.clock.now)
+      result = run()
+
+      def read():
+        self.clock.now = max(self.clock.now, submitted[0] + .034)
+        return result.numpy()
+
+      return SimpleNamespace(numpy=read)
+
+    with patch.object(self.wire, "send", side_effect=blocked), patch.object(self.local, "run", side_effect=submit):
+      self.frame()
+    assert submitted == first and len(first) == 1
+    assert self.clock.now - first[0] < lan.KEEP_UP_S
+    assert self.g.driving and self.g.failed is None and len(self.wire.requests) == 1
+
+  def test_c11_partial_send_does_not_restart_the_reply_deadline(self):
+    self.connect()
+    self.local.long, self.long = .4, -.2
+    self.delay = .095  # 7 ms waiting for the socket plus 95 ms exceeds LATE_S
+    send = self.wire.send
+    prefix = bytearray()
+
+    def split(data):
+      if not prefix:
+        prefix.extend(data[:1024])
+        return 1024
+      self.clock.sleep(.007)
+      send(bytes(prefix) + bytes(data))
+      return len(data)
+
+    with patch.object(self.wire, "send", side_effect=split):
+      np.testing.assert_allclose(self.frame(), [0., .4])
+    assert not self.g.driving and self.g._asked_at is not None
+    assert np.isclose(self.clock.now - self.g._asked_at, lan.LATE_S)
+    self.delay = .015
+    np.testing.assert_allclose(self.frame(), [0., .4])
+    assert [p["id"] for p in self.wire.requests] == ["0", "1"]
+    assert self.g.failed is None and self.g._fill_ins == 1
+
+  def test_c11_rebuilding_history_uses_only_remaining_send_budget(self):
+    self.connect()
+    self.g.driving = False
+    self.g._fit_at = self.clock.now
+    send, run = self.wire.send, self.local.run
+    writes = []
+    first = bytearray()
+
+    def submit():
+      self.clock.sleep(.004)
+      return run()
+
+    def split(data):
+      writes.append(self.wire.timeout)
+      if len(writes) == 1:
+        first.extend(data[:1024])
+        return 1024
+      if len(writes) == 2:
+        self.clock.sleep(self.wire.timeout)
+        raise TimeoutError
+      send(bytes(first) + bytes(data))
+      return len(data)
+
+    with patch.object(self.wire, "send", side_effect=split), patch.object(self.local, "run", side_effect=submit):
+      self.frame(clear=True)
+      assert self.g._to_send and self.g._asked_at is not None and self.g._seq == 1
+      self.delay = 0.
+      assert self.g._answer(0.) is not None
+    np.testing.assert_allclose(writes, [0., lan.SEND_S - .004, 0.], atol=1e-9)
+    assert not self.g._to_send and self.g._seq == 1 and self.local.runs == [1]
+    assert len(self.wire.requests) == 1 and self.wire.requests[0]["parameters"]["clear_turn_desire"]
+    assert not self.g.driving and self.g.failed is None
+
+  def test_c11_disconnect_during_deferred_send_keeps_current_local_frame(self):
+    self.connect()
+    self.g.driving = False
+    self.g._fit_at = self.clock.now
+    self.local.long = .4
+    with patch.object(self.wire, "send", side_effect=[1024, BrokenPipeError()]):
+      np.testing.assert_allclose(self.frame(), [0., .4])
+    assert isinstance(self.g.failed, BrokenPipeError)
+    assert self.g._sock is None and not self.g._to_send and self.g._asked_at is None
+    self.params.put_bool.assert_called_once_with("GpuOnLanActive", False)
+    self.frame()
+    assert self.local.runs == [1, 2] and self.local.warps == [1]
+
+  def test_other_native_models_keep_the_initial_send_wait(self):
+    self.connect(model="C1.0")
+    send = self.wire.send
+    writes = []
+
+    def record(data):
+      writes.append((self.wire.timeout, len(self.local.runs)))
+      return send(data)
+
+    with patch.object(self.wire, "send", side_effect=record):
+      self.frame()
+    np.testing.assert_allclose(writes, [(lan.SEND_S, 0)], atol=1e-9)
 
   def test_nonfinite_local_after_valid_response_does_not_credit_that_response(self):
     self.connect()
@@ -273,7 +389,7 @@ class TestV2Standby(unittest.TestCase):
 
   def test_v2_warmup_clears_recurrent_inputs_and_fake_cameras(self):
     from openpilot.sunnypilot.modeld_v2.modeld import prepare_native_lan
-    model = Mock(adapter=self.local, prev_desire=np.ones(8, np.float32))
+    model = Mock(adapter=self.local, prev_desire=np.ones(8, np.float32), bundle_name="C1.1")
     client = Mock()
     client.connect.return_value = True
     self.local.numpy_inputs.update(tfm=np.zeros((2, 3, 3), np.float32), light_tfm=np.zeros((1, 3, 3), np.float32))
@@ -285,6 +401,7 @@ class TestV2Standby(unittest.TestCase):
          patch.object(self.local, "reset_warmup_buffers", reset, create=True):
       copy.side_effect = lambda _: client.connect.assert_called_once()
       assert prepare_native_lan(model, client)
+      assert client.connect.call_args.kwargs["v2_model"] == "C1.1"
       client.request.assert_not_called()
       copy.side_effect = None
       copy.assert_called_once_with(frames)
